@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Conditional Access &amp; MFA Gap Report - Contoso Ltd (Sample)</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; margin: 0; background: #f1f4f8; color: #1f2d3d; font-size: 13px; }
+  header { background: #12263a; color: #fff; padding: 22px 28px; }
+  header h1 { margin: 0; font-size: 22px; font-weight: 600; }
+  header .sub { color: #a9c1d9; margin-top: 4px; font-size: 12px; }
+  .badge-sample { background: #f59e0b; color: #12263a; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; margin-left: 8px; vertical-align: middle; }
+  main { padding: 20px 28px 40px; max-width: 1500px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: #fff; border: 1px solid #dce3eb; border-left: 5px solid #1b5e9e; border-radius: 8px; padding: 14px 16px; }
+  .card.ok { border-left-color: #0f7b3e; } .card.warning { border-left-color: #b25e09; } .card.critical { border-left-color: #b42318; }
+  .card-label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: #64748b; font-weight: 600; }
+  .card-value { font-size: 20px; font-weight: 700; margin: 4px 0 2px; color: #17324d; }
+  .card-sub { font-size: 11.5px; color: #64748b; }
+  section { background: #fff; border: 1px solid #dce3eb; border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: #17324d; }
+  table { border-collapse: collapse; width: 100%; }
+  th { background: #eef2f6; text-align: left; padding: 7px 9px; font-size: 11.5px; color: #334155; border-bottom: 1px solid #cbd5e1; white-space: nowrap; }
+  td { padding: 7px 9px; border-bottom: 1px solid #e8edf2; vertical-align: top; }
+  .table-wrap { overflow-x: auto; }
+  td.status { font-weight: 700; white-space: nowrap; }
+  td.status.critical { color: #b42318; } td.status.warning { color: #b25e09; } td.status.ok { color: #0f7b3e; }
+  .muted { color: #64748b; margin: 4px 0; }
+  .warnings { margin: 0; padding-left: 18px; color: #b25e09; }
+  footer { color: #64748b; font-size: 11.5px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Conditional Access &amp; MFA Gap Report <span class="badge-sample">SAMPLE DATA</span></h1>
+  <div class="sub">Contoso Ltd (Sample) &middot; Tenant 11111111-2222-3333-4444-555555555555 &middot; Generated 2026-12-24 00:59:19 &middot; v1.1.0</div>
+</header>
+<main>
+  <div class="cards"><div class="card warning"><div class="card-label">MFA Coverage</div><div class="card-value">73.3%</div><div class="card-sub">11 of 15 enabled members covered</div></div>
+<div class="card critical"><div class="card-label">Admin Protection</div><div class="card-value">3 / 4</div><div class="card-sub">2 PIM eligible &#183; 1 break-glass admin(s)</div></div>
+<div class="card critical"><div class="card-label">Legacy Authentication</div><div class="card-value">Report-only</div><div class="card-sub">3 successful legacy sign-in(s)</div></div>
+<div class="card info"><div class="card-label">Conditional Access Policies</div><div class="card-value">8</div><div class="card-sub">8 enabled &#183; 3 report-only &#183; 1 disabled</div></div>
+<div class="card warning"><div class="card-label">Uncovered Accounts</div><div class="card-value">6</div><div class="card-sub">4 not MFA registered</div></div>
+<div class="card critical"><div class="card-label">Findings</div><div class="card-value">3 critical &#183; 21 warning</div><div class="card-sub">3 OK checks</div></div>
+<div class="card warning"><div class="card-label">Microsoft Baseline</div><div class="card-value">3 / 15</div><div class="card-sub">6 not configured &#183; 4 report-only &#183; 2 partial</div></div>
+</div>
+  <section><h2>Microsoft Baseline &mdash; Recommended Conditional Access Templates</h2><p class="muted">Status of Microsoft's recommended Conditional Access policy templates (Secure foundation, Zero Trust, Protect administrator). Statuses: Enforced / Partial / Report-only / Not configured.</p><div class="table-wrap"><table><thead><tr>
+<th>Category</th><th>Template</th><th>Status</th><th>Detail</th><th>Recommendation</th></tr></thead><tbody>
+<tr><td>Secure foundation</td><td>Require multifactor authentication for all users</td><td class="status warning">Report-only</td><td>Only report-only: Require MFA for All Users (legacy pilot)</td><td>Create an enforced policy targeting All users and All resources with the Require multifactor authentication grant (or Multifactor authentication strength); exclude only break-glass accounts.</td></tr>
+<tr><td>Secure foundation</td><td>Require multifactor authentication for admins</td><td class="status warning">Partial</td><td>3 of 4 admin account(s) covered; not covered: carlos@contoso.com.</td><td>Include all admin roles or an admin group in an enforced MFA policy; exclude only dedicated break-glass accounts.</td></tr>
+<tr><td>Protect administrator</td><td>Require phishing-resistant multifactor authentication for administrators</td><td class="status critical">Not configured</td><td>No policy requires the built-in Phishing-resistant MFA authentication strength for admins.</td><td>Require the built-in Phishing-resistant MFA authentication strength (00000000-0000-0000-0000-000000000004) for admin roles after registering FIDO2 / Windows Hello for Business / certificate-based authentication.</td></tr>
+<tr><td>Secure foundation</td><td>Block legacy authentication</td><td class="status warning">Report-only</td><td>Only report-only: Block legacy authentication</td><td>Review impact and switch the legacy authentication block policy from report-only to enabled.</td></tr>
+<tr><td>Secure foundation</td><td>Require multifactor authentication for admins accessing Microsoft admin portals</td><td class="status critical">Not configured</td><td>No enabled MFA policy targets Microsoft Admin Portals (and no enforced all-users MFA policy covers all apps).</td><td>Create an enforced policy targeting the Microsoft Admin Portals cloud app (or All resources) for admin roles, requiring MFA or phishing-resistant MFA.</td></tr>
+<tr><td>Secure foundation</td><td>Require multifactor authentication for Azure management</td><td class="status critical">Not configured</td><td>No enabled MFA policy targets the Windows Azure Service Management API (Azure management) app and no enforced all-users all-apps MFA policy exists.</td><td>Create an enforced policy targeting All users and the Azure management app (797f4846-ba00-4fd7-ba43-dac1f8f63013) requiring MFA.</td></tr>
+<tr><td>Secure foundation</td><td>Securing security info registration</td><td class="status ok">Enforced</td><td>Enforced by: Protect security info registration</td><td>Create an enforced policy targeting the user action Register security information (urn:user:registersecurityinfo) for All users, excluding guests and break-glass accounts, requiring MFA (typically outside trusted locations).</td></tr>
+<tr><td>Secure foundation</td><td>Require compliant device</td><td class="status critical">Not configured</td><td>No enabled policy requires a compliant or Microsoft Entra hybrid joined device for all users and all cloud apps.</td><td>Create an enforced policy targeting All users and All resources requiring a compliant or Microsoft Entra hybrid joined device (consider piloting first).</td></tr>
+<tr><td>Secure foundation</td><td>Require compliant or Microsoft Entra hybrid joined device or multifactor authentication for all users</td><td class="status critical">Not configured</td><td>No enabled policy offers the compliant/hybrid-joined device OR MFA choice for all users and all cloud apps.</td><td>Create an enforced policy targeting All users and All resources requiring compliant device OR Microsoft Entra hybrid joined device OR multifactor authentication (operator OR).</td></tr>
+<tr><td>Zero Trust</td><td>Require multifactor authentication for guest access</td><td class="status warning">Report-only</td><td>Only report-only: Require MFA for All Users (legacy pilot)</td><td>Enable the guest MFA policy after reviewing impact.</td></tr>
+<tr><td>Zero Trust</td><td>Require multifactor authentication for risky sign-ins</td><td class="status ok">Enforced</td><td>Enforced by: Require MFA for risky sign-ins</td><td>Requires Microsoft Entra ID P2. Create an enforced policy targeting All users and All cloud apps with sign-in risk Medium/High, requiring MFA (or blocking access for High).</td></tr>
+<tr><td>Zero Trust</td><td>Require password change for high-risk users</td><td class="status warning">Report-only</td><td>Only report-only: Require password change for high-risk users</td><td>Requires Microsoft Entra ID P2. Create an enforced policy targeting All users and All cloud apps with user risk High, requiring a secure password change (or block access).</td></tr>
+<tr><td>Zero Trust</td><td>Block access for unknown or unsupported device platform</td><td class="status ok">Enforced</td><td>Enforced by: Block unsupported device platforms</td><td>Create an enforced policy targeting All users and All cloud apps, with Device platforms Include All and Exclude the supported platforms (Android, iOS, Windows, macOS), Grant Block access.</td></tr>
+<tr><td>Zero Trust</td><td>Require approved client apps or app protection policies</td><td class="status critical">Not configured</td><td>No policy requires an approved client app or app protection policy.</td><td>Create an enforced policy for mobile platforms (Android/iOS) requiring approved client apps or app protection policies (Intune MAM).</td></tr>
+<tr><td>Protect administrator</td><td>Require compliant or Microsoft Entra hybrid joined device for administrators</td><td class="status warning">Partial</td><td>2 of 4 admin account(s) covered; not covered: priya@contoso.com, carlos@contoso.com.</td><td>Extend the compliant/hybrid joined device policy to all admin roles.</td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>Findings &amp; Remediation</h2><div class="table-wrap"><table><thead><tr>
+<th>Status</th><th>Section</th><th>Check</th><th>Detail</th><th>Remediation</th></tr></thead><tbody>
+<tr><td class="status warning">Warning</td><td>MFA Coverage</td><td>Enforced MFA coverage below target</td><td>11 of 15 enabled member account(s) are covered by an enforced MFA policy (73.3%). 4 have only partial coverage, 0 are not covered at all.</td><td>Extend enforced MFA policies to the uncovered accounts (target 90%+).</td></tr>
+<tr><td class="status warning">Warning</td><td>MFA Registration</td><td>MFA registration below target</td><td>11 of 15 enabled member account(s) are registered for MFA (73.3%). 4 account(s) are not registered.</td><td>Run a registration campaign and require MFA registration via Conditional Access so uncovered users cannot sign in without registering.</td></tr>
+<tr><td class="status critical">Critical</td><td>Admin Protection</td><td>Privileged accounts not covered by enforced MFA</td><td>1 of 4 non-break-glass admin account(s) are not fully covered: carlos@contoso.com (PIM eligible) (Partial). Scope: 2 active, 2 PIM eligible-only. Break-glass account(s) excluded from this count: breakglass@contoso.com.</td><td>Include all admin roles or an admin group in an enforced MFA + compliant device policy; exclude only dedicated break-glass accounts. PIM eligible admins must also be covered so role activation cannot bypass MFA.</td></tr>
+<tr><td class="status ok">OK</td><td>Admin Protection</td><td>PIM eligible role assignments</td><td>2 PIM eligible role assignment(s): priya@contoso.com (PIM eligible) -&gt; User Administrator; carlos@contoso.com (PIM eligible) -&gt; Exchange Administrator. Eligible admins are included in the admin coverage and registration checks.</td><td>Review PIM eligible assignments regularly and apply MFA / phishing-resistant MFA to admin roles.</td></tr>
+<tr><td class="status ok">OK</td><td>Admin Protection</td><td>Admin MFA registration</td><td>All 4 non-break-glass admin account(s) are MFA registered (2 active, 2 PIM eligible-only).</td><td>Maintain registration before granting privileged roles.</td></tr>
+<tr><td class="status warning">Warning</td><td>Admin Protection</td><td>Admins without phishing-resistant MFA method</td><td>3 of 4 non-break-glass admin(s) have no phishing-resistant method registered: john@contoso.com, priya@contoso.com (PIM eligible), carlos@contoso.com (PIM eligible).</td><td>Register FIDO2 security keys, Windows Hello for Business, certificate-based authentication or passkeys for these admins before enforcing the phishing-resistant MFA template.</td></tr>
+<tr><td class="status critical">Critical</td><td>Legacy Authentication</td><td>Legacy authentication only blocked in report-only mode</td><td>Report-only policy: Block legacy authentication. Legacy protocols are still allowed.</td><td>Switch the legacy authentication block policy from report-only to enabled after reviewing impact.</td></tr>
+<tr><td class="status warning">Warning</td><td>Policy Hygiene</td><td>Report-only policies without an enforced equivalent</td><td>Report-only: Block legacy authentication, Require MFA for All Users (legacy pilot), Require password change for high-risk users.</td><td>Review impact and enable the report-only policies, or retire them if superseded.</td></tr>
+<tr><td class="status warning">Warning</td><td>Policy Hygiene</td><td>Policies with no assignments</td><td>Ineffective policies: Draft policy - no assignments.</td><td>Assign users/groups and cloud apps to these policies, or disable and delete them.</td></tr>
+<tr><td class="status warning">Warning</td><td>Policy Hygiene</td><td>Stale policies not reviewed recently</td><td>Not modified in 180+ days: Require MFA for All Users (legacy pilot) (2025-11-19).</td><td>Review these policies against current business requirements and remove obsolete ones.</td></tr>
+<tr><td class="status warning">Warning</td><td>Policy Hygiene</td><td>Policies reference missing objects</td><td>&#39;Require MFA for All Staff&#39; references unknown group g-deleted-contractors</td><td>Open each policy in the Entra admin center and replace or remove the deleted objects.</td></tr>
+<tr><td class="status ok">OK</td><td>Exclusions</td><td>Admin exclusions in MFA policies</td><td>No non-break-glass admin account is excluded from an MFA policy it would otherwise match.</td><td>Keep exclusions limited to dedicated break-glass accounts.</td></tr>
+<tr><td class="status warning">Warning</td><td>Guest Access</td><td>Guests not covered by enforced MFA</td><td>2 of 2 enabled guest account(s) lack full enforced MFA coverage: guest@fabrikam.com, guest2@fabrikam.com.</td><td>Include guests in an enforced MFA policy (All users or a guest-targeted policy).</td></tr>
+<tr><td class="status critical">Critical</td><td>Sign-in Evidence</td><td>Successful legacy authentication sign-ins detected</td><td>3 successful legacy sign-in(s) from 3 account(s) in the last 7 day(s): ava@contoso.com, liam@contoso.com, tom@contoso.com.</td><td>Enable an enforced legacy authentication block policy and reset credentials for affected accounts.</td></tr>
+<tr><td class="status warning">Warning</td><td>Sign-in Evidence</td><td>Successful sign-ins matched report-only policies</td><td>In the last 7 day(s): &#39;Block legacy authentication&#39; matched 1 user(s).</td><td>Review the impact and enable these policies, or confirm they are intentionally report-only.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require multifactor authentication for all users</td><td>[Report-only] Only report-only: Require MFA for All Users (legacy pilot)</td><td>Create an enforced policy targeting All users and All resources with the Require multifactor authentication grant (or Multifactor authentication strength); exclude only break-glass accounts.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require multifactor authentication for admins</td><td>[Partial] 3 of 4 admin account(s) covered; not covered: carlos@contoso.com.</td><td>Include all admin roles or an admin group in an enforced MFA policy; exclude only dedicated break-glass accounts.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require phishing-resistant multifactor authentication for administrators</td><td>[Not configured] No policy requires the built-in Phishing-resistant MFA authentication strength for admins.</td><td>Require the built-in Phishing-resistant MFA authentication strength (00000000-0000-0000-0000-000000000004) for admin roles after registering FIDO2 / Windows Hello for Business / certificate-based authentication.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Block legacy authentication</td><td>[Report-only] Only report-only: Block legacy authentication</td><td>Review impact and switch the legacy authentication block policy from report-only to enabled.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require multifactor authentication for admins accessing Microsoft admin portals</td><td>[Not configured] No enabled MFA policy targets Microsoft Admin Portals (and no enforced all-users MFA policy covers all apps).</td><td>Create an enforced policy targeting the Microsoft Admin Portals cloud app (or All resources) for admin roles, requiring MFA or phishing-resistant MFA.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require multifactor authentication for Azure management</td><td>[Not configured] No enabled MFA policy targets the Windows Azure Service Management API (Azure management) app and no enforced all-users all-apps MFA policy exists.</td><td>Create an enforced policy targeting All users and the Azure management app (797f4846-ba00-4fd7-ba43-dac1f8f63013) requiring MFA.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require compliant device</td><td>[Not configured] No enabled policy requires a compliant or Microsoft Entra hybrid joined device for all users and all cloud apps.</td><td>Create an enforced policy targeting All users and All resources requiring a compliant or Microsoft Entra hybrid joined device (consider piloting first).</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require compliant or Microsoft Entra hybrid joined device or multifactor authentication for all users</td><td>[Not configured] No enabled policy offers the compliant/hybrid-joined device OR MFA choice for all users and all cloud apps.</td><td>Create an enforced policy targeting All users and All resources requiring compliant device OR Microsoft Entra hybrid joined device OR multifactor authentication (operator OR).</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require multifactor authentication for guest access</td><td>[Report-only] Only report-only: Require MFA for All Users (legacy pilot)</td><td>Enable the guest MFA policy after reviewing impact.</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require password change for high-risk users</td><td>[Report-only] Only report-only: Require password change for high-risk users</td><td>Requires Microsoft Entra ID P2. Create an enforced policy targeting All users and All cloud apps with user risk High, requiring a secure password change (or block access).</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require approved client apps or app protection policies</td><td>[Not configured] No policy requires an approved client app or app protection policy.</td><td>Create an enforced policy for mobile platforms (Android/iOS) requiring approved client apps or app protection policies (Intune MAM).</td></tr>
+<tr><td class="status warning">Warning</td><td>Microsoft Baseline</td><td>Require compliant or Microsoft Entra hybrid joined device for administrators</td><td>[Partial] 2 of 4 admin account(s) covered; not covered: priya@contoso.com, carlos@contoso.com.</td><td>Extend the compliant/hybrid joined device policy to all admin roles.</td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>Privileged Accounts (active + PIM eligible)</h2><p class="muted">Active role holders come from /directoryRoles; PIM eligible assignments come from /roleManagement/directory/roleEligibilityScheduleInstances. Phishing-resistant = FIDO2, Windows Hello for Business, certificate-based authentication or passkey.</p><div class="table-wrap"><table><thead><tr>
+<th>DisplayName</th><th>UserPrincipalName</th><th>Assignment</th><th>Roles</th><th>Coverage</th><th>MfaRegistered</th><th>PhishingResistant</th></tr></thead><tbody>
+<tr><td>Break Glass Admin</td><td>breakglass@contoso.com</td><td>Active</td><td>Global Administrator</td><td>Partial</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>Carlos Mendes</td><td>carlos@contoso.com</td><td>PIM eligible</td><td>Exchange Administrator (eligible)</td><td>Partial</td><td>Yes</td><td>No</td></tr>
+<tr><td>Jane Doe</td><td>jane@contoso.com</td><td>Active</td><td>Global Administrator</td><td>Full</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>John Smith</td><td>john@contoso.com</td><td>Active</td><td>Exchange Administrator</td><td>Full</td><td>Yes</td><td>No</td></tr>
+<tr><td>Priya Nair</td><td>priya@contoso.com</td><td>PIM eligible</td><td>User Administrator (eligible)</td><td>Full</td><td>Yes</td><td>No</td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>Uncovered Accounts (not fully covered by an enforced MFA policy)</h2><div class="table-wrap"><table><thead><tr>
+<th>DisplayName</th><th>UserPrincipalName</th><th>Type</th><th>IsAdmin</th><th>Roles</th><th>Coverage</th><th>Reason</th></tr></thead><tbody>
+<tr><td>Break Glass Admin</td><td>breakglass@contoso.com</td><td>Member</td><td>Yes</td><td>Global Administrator</td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+<tr><td>Carlos Mendes</td><td>carlos@contoso.com</td><td>Member</td><td>Yes</td><td>Exchange Administrator</td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+<tr><td>Guest Two</td><td>guest2@fabrikam.com</td><td>Guest</td><td>No</td><td></td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+<tr><td>Guest User</td><td>guest@fabrikam.com</td><td>Guest</td><td>No</td><td></td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+<tr><td>Noah Wilson</td><td>noah@contoso.com</td><td>Member</td><td>No</td><td></td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+<tr><td>Oliver Davis</td><td>oliver@contoso.com</td><td>Member</td><td>No</td><td></td><td>Partial</td><td>Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions).</td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>MFA Not Registered</h2><div class="table-wrap"><table><thead><tr>
+<th>DisplayName</th><th>UserPrincipalName</th><th>IsAdmin</th></tr></thead><tbody>
+<tr><td>Grace Liu</td><td>grace@contoso.com</td><td>No</td></tr>
+<tr><td>Liam O&#39;Brien</td><td>liam@contoso.com</td><td>No</td></tr>
+<tr><td>Oliver Davis</td><td>oliver@contoso.com</td><td>No</td></tr>
+<tr><td>Tom Becker</td><td>tom@contoso.com</td><td>No</td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>Conditional Access Policies</h2><div class="table-wrap"><table><thead><tr>
+<th>DisplayName</th><th>State</th><th>IncludedUsers</th><th>ExcludedUsers</th><th>IncludedApps</th><th>ClientAppTypes</th><th>GrantControls</th><th>Modified</th><th>Notes</th></tr></thead><tbody>
+<tr><td>Require MFA for All Staff</td><td>Enabled</td><td>All Staff</td><td>1 user(s), g-deleted-contractors (missing)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2026-11-09</td><td>Missing group ref</td></tr>
+<tr><td>Require MFA and compliant device for admins</td><td>Enabled</td><td>IT Admins</td><td>1 user(s)</td><td>All cloud apps</td><td>all</td><td>mfa AND compliantDevice</td><td>2026-12-04</td><td></td></tr>
+<tr><td>Block legacy authentication</td><td>Report-only</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>exchangeActiveSync, other</td><td>block</td><td>2026-10-25</td><td></td></tr>
+<tr><td>Require MFA for browser access - all users</td><td>Enabled</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>browser</td><td>mfa</td><td>2026-09-25</td><td></td></tr>
+<tr><td>Require MFA outside trusted locations</td><td>Enabled</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2026-08-26</td><td></td></tr>
+<tr><td>Require MFA for All Users (legacy pilot)</td><td>Report-only</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2025-11-19</td><td>Stale</td></tr>
+<tr><td>Finance MFA pilot</td><td>Disabled</td><td>All Staff</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2025-08-11</td><td>Disabled</td></tr>
+<tr><td>Draft policy - no assignments</td><td>Enabled</td><td>(none)</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2026-12-09</td><td>No assignments</td></tr>
+<tr><td>Protect security info registration</td><td>Enabled</td><td>All users</td><td>1 user(s)</td><td>User action: Register security information</td><td>all</td><td>mfa</td><td>2026-11-24</td><td></td></tr>
+<tr><td>Block unsupported device platforms</td><td>Enabled</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>block</td><td>2026-11-29</td><td></td></tr>
+<tr><td>Require MFA for risky sign-ins</td><td>Enabled</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>mfa</td><td>2026-11-14</td><td></td></tr>
+<tr><td>Require password change for high-risk users</td><td>Report-only</td><td>All users</td><td>(none)</td><td>All cloud apps</td><td>all</td><td>passwordChange</td><td>2026-11-04</td><td></td></tr>
+</tbody></table></div>
+</section>
+  <section><h2>Successful Legacy Authentication Sign-ins (last 7 day(s))</h2><div class="table-wrap"><table><thead><tr>
+<th>UserPrincipalName</th><th>App</th><th>ClientApp</th><th>Time</th><th>IPAddress</th></tr></thead><tbody>
+<tr><td>tom@contoso.com</td><td>Office 365 Exchange Online</td><td>IMAP4</td><td>2026-12-23T00:59:19.6872754+00:00</td><td>203.0.113.10</td></tr>
+<tr><td>liam@contoso.com</td><td>Office 365 Exchange Online</td><td>POP3</td><td>2026-12-22T00:59:19.6872754+00:00</td><td>198.51.100.24</td></tr>
+<tr><td>ava@contoso.com</td><td>Office 365 Exchange Online</td><td>IMAP4</td><td>2026-12-22T00:59:19.6872754+00:00</td><td>192.0.2.55</td></tr>
+</tbody></table></div>
+</section>
+  
+  <footer>Thresholds: MFA good &ge; 90% &middot; MFA warn &ge; 60% &middot; stale policy &ge; 180 days &middot; sign-in window 7 day(s).</footer>
+</main>
+</body>
+</html>

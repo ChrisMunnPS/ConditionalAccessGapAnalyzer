@@ -8,7 +8,8 @@
     roles, authentication-method registration details and recent sign-ins, then computes effective coverage:
 
       * Which enabled member accounts are covered by an enforced MFA policy (full, partial or none)
-      * Which privileged (directory role) accounts are covered, and which are not MFA registered
+      * Which privileged (directory role) accounts - active and PIM eligible - are covered, MFA registered
+        and have a phishing-resistant method registered
       * Whether legacy authentication is blocked by an enforced policy, only report-only, or not at all
       * Report-only policies with no enforced equivalent
       * Policies with no assignments, stale policies, broken group/user references
@@ -46,7 +47,7 @@ param(
     [switch]$SelfTest
 )
 
-$script:ToolVersion = '1.0.0'
+$script:ToolVersion = '1.1.0'
 $script:RequiredGraphScopes = @(
     'Policy.Read.All',
     'User.Read.All',
@@ -259,6 +260,7 @@ function Get-CALiveData {
         Users     = @()
         Groups    = @()
         Roles     = @()
+        EligibleRoleAssignments = @()
         Policies  = @()
         SignIns   = @()
         Warnings  = @()
@@ -308,6 +310,10 @@ function Get-CALiveData {
             $data.Users = @(foreach ($u in $rawUsers) {
                     $upnKey = ([string]$u.userPrincipalName).ToLowerInvariant()
                     $reg = $regByUpn[$upnKey]
+                    $methods = @()
+                    if ($regAvailable -and $reg -and $reg.methodsRegistered) {
+                        $methods = @($reg.methodsRegistered | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                    }
                     [PSCustomObject]@{
                         id                    = [string]$u.id
                         displayName           = [string]$u.displayName
@@ -316,6 +322,8 @@ function Get-CALiveData {
                         userType              = if ($u.userType) { [string]$u.userType } else { 'Member' }
                         onPremisesSyncEnabled = [bool]$u.onPremisesSyncEnabled
                         mfaRegistered         = if ($regAvailable -and $reg) { [bool]$reg.isMfaRegistered } elseif ($regAvailable) { $false } else { $null }
+                        methodsRegistered     = @($methods)
+                        phishingResistantRegistered = if ($regAvailable) { Test-CAPhishingResistantMethod -Methods $methods } else { $null }
                     }
                 })
             Write-CALog -Sync $Sync -Level 'OK' -Category 'Collect' -Message ("Collected {0} user(s)." -f @($data.Users).Count)
@@ -377,6 +385,42 @@ function Get-CALiveData {
             $warnings.Add($msg); Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message $msg
         }
 
+        Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading PIM eligible role assignments...'
+        try {
+            $roleDefNames = @{}
+            try {
+                $roleDefs = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName'
+                foreach ($rd in $roleDefs) { if ($rd.id) { $roleDefNames[[string]$rd.id] = [string]$rd.displayName } }
+            } catch {
+                Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message ("Role definitions unavailable; eligible role names may show IDs: {0}" -f (Get-CAErrorText $_))
+            }
+            foreach ($r in @($data.Roles)) {
+                $rtid = [string]$r.roleTemplateId
+                if ($rtid -and -not $roleDefNames.ContainsKey($rtid)) { $roleDefNames[$rtid] = [string]$r.displayName }
+            }
+            $rawEligible = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilityScheduleInstances?$expand=principal($select=id,displayName,userPrincipalName,userType,accountEnabled)'
+            $eligList = New-Object System.Collections.Generic.List[object]
+            foreach ($e in $rawEligible) {
+                $principalId = [string]$e.principalId
+                if ([string]::IsNullOrWhiteSpace($principalId)) { continue }
+                $rdId = [string]$e.roleDefinitionId
+                $roleName = if ($roleDefNames.ContainsKey($rdId)) { $roleDefNames[$rdId] } else { $rdId }
+                $eligList.Add([PSCustomObject]@{
+                        principalId     = $principalId
+                        roleTemplateId  = $rdId
+                        roleDisplayName = $roleName
+                        memberType      = [string]$e.memberType
+                        startDateTime   = $e.startDateTime
+                        endDateTime     = $e.endDateTime
+                    })
+            }
+            $data.EligibleRoleAssignments = $eligList.ToArray()
+            Write-CALog -Sync $Sync -Level 'OK' -Category 'Collect' -Message ("Collected {0} PIM eligible role assignment(s)." -f $eligList.Count)
+        } catch {
+            $msg = "PIM eligible role assignments unavailable (Entra ID P2 / RoleManagement.Read.Directory may be required): $(Get-CAErrorText $_)"
+            $warnings.Add($msg); Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message $msg
+        }
+
         Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message ("Reading sign-ins from the last {0} day(s)..." -f $SignInDays)
         try {
             $since = (Get-Date).AddDays(-1 * $SignInDays).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -428,31 +472,33 @@ function Get-CASampleData {
     param()
     $now = Get-Date
     $u = {
-        param($id, $name, $upn, $enabled, $type, $mfa)
+        param($id, $name, $upn, $enabled, $type, $mfa, $methods = @())
         [PSCustomObject]@{
             id = $id; displayName = $name; userPrincipalName = $upn; accountEnabled = $enabled
             userType = $type; onPremisesSyncEnabled = $false; mfaRegistered = $mfa
+            methodsRegistered = @($methods)
+            phishingResistantRegistered = if ($null -eq $mfa) { $null } else { Test-CAPhishingResistantMethod -Methods @($methods) }
         }
     }
     $users = @(
-        (& $u 'u01' 'Jane Doe' 'jane@contoso.com' $true 'Member' $true)
-        (& $u 'u02' 'John Smith' 'john@contoso.com' $true 'Member' $true)
-        (& $u 'u03' 'Break Glass Admin' 'breakglass@contoso.com' $true 'Member' $true)
-        (& $u 'u04' 'Priya Nair' 'priya@contoso.com' $true 'Member' $true)
-        (& $u 'u05' 'Tom Becker' 'tom@contoso.com' $true 'Member' $false)
-        (& $u 'u06' 'Aisha Khan' 'aisha@contoso.com' $true 'Member' $true)
-        (& $u 'u07' "Liam O'Brien" 'liam@contoso.com' $true 'Member' $false)
-        (& $u 'u08' 'Sophie Martin' 'sophie@contoso.com' $true 'Member' $true)
-        (& $u 'u09' 'Noah Wilson' 'noah@contoso.com' $true 'Member' $true)
-        (& $u 'u10' 'Mia Taylor' 'mia@contoso.com' $false 'Member' $false)
-        (& $u 'u11' 'Ethan Brown' 'ethan@contoso.com' $true 'Member' $true)
-        (& $u 'u12' 'Ava Johnson' 'ava@contoso.com' $true 'Member' $true)
-        (& $u 'u13' 'Oliver Davis' 'oliver@contoso.com' $true 'Member' $false)
-        (& $u 'u14' 'Isla Thomas' 'isla@contoso.com' $true 'Member' $true)
-        (& $u 'u15' 'Guest User' 'guest@fabrikam.com' $true 'Guest' $false)
-        (& $u 'u16' 'Guest Two' 'guest2@fabrikam.com' $true 'Guest' $true)
-        (& $u 'u17' 'Carlos Mendes' 'carlos@contoso.com' $true 'Member' $true)
-        (& $u 'u18' 'Grace Liu' 'grace@contoso.com' $true 'Member' $false)
+        (& $u 'u01' 'Jane Doe' 'jane@contoso.com' $true 'Member' $true @('fido2', 'microsoftAuthenticatorPush'))
+        (& $u 'u02' 'John Smith' 'john@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush', 'sms'))
+        (& $u 'u03' 'Break Glass Admin' 'breakglass@contoso.com' $true 'Member' $true @('windowsHelloForBusiness', 'fido2'))
+        (& $u 'u04' 'Priya Nair' 'priya@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush', 'softwareOath'))
+        (& $u 'u05' 'Tom Becker' 'tom@contoso.com' $true 'Member' $false @())
+        (& $u 'u06' 'Aisha Khan' 'aisha@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush'))
+        (& $u 'u07' "Liam O'Brien" 'liam@contoso.com' $true 'Member' $false @())
+        (& $u 'u08' 'Sophie Martin' 'sophie@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush', 'sms'))
+        (& $u 'u09' 'Noah Wilson' 'noah@contoso.com' $true 'Member' $true @('passKeyDeviceBound'))
+        (& $u 'u10' 'Mia Taylor' 'mia@contoso.com' $false 'Member' $false @())
+        (& $u 'u11' 'Ethan Brown' 'ethan@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush'))
+        (& $u 'u12' 'Ava Johnson' 'ava@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush', 'sms'))
+        (& $u 'u13' 'Oliver Davis' 'oliver@contoso.com' $true 'Member' $false @())
+        (& $u 'u14' 'Isla Thomas' 'isla@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush'))
+        (& $u 'u15' 'Guest User' 'guest@fabrikam.com' $true 'Guest' $false @())
+        (& $u 'u16' 'Guest Two' 'guest2@fabrikam.com' $true 'Guest' $true @('microsoftAuthenticatorPush'))
+        (& $u 'u17' 'Carlos Mendes' 'carlos@contoso.com' $true 'Member' $true @('microsoftAuthenticatorPush'))
+        (& $u 'u18' 'Grace Liu' 'grace@contoso.com' $true 'Member' $false @())
     )
     $groups = @(
         [PSCustomObject]@{ id = 'g1'; displayName = 'All Staff'; groupTypes = @(); membershipRule = ''; memberIds = @('u04', 'u05', 'u06', 'u07', 'u08', 'u09', 'u10', 'u11', 'u12', 'u14', 'u18') }
@@ -462,6 +508,10 @@ function Get-CASampleData {
     $roles = @(
         [PSCustomObject]@{ id = 'r1'; displayName = 'Global Administrator'; roleTemplateId = '62e90394-69f5-4237-9190-012177145e10'; memberIds = @('u01', 'u03') }
         [PSCustomObject]@{ id = 'r2'; displayName = 'Exchange Administrator'; roleTemplateId = '29232cdf-9323-42fd-ade2-1d097af3e4de'; memberIds = @('u02') }
+    )
+    $eligible = @(
+        [PSCustomObject]@{ principalId = 'u04'; roleTemplateId = 'fe930be7-5e62-47db-91af-98c3a49a38b1'; roleDisplayName = 'User Administrator'; memberType = 'Direct'; startDateTime = $now.AddDays(-60); endDateTime = $null }
+        [PSCustomObject]@{ principalId = 'u17'; roleTemplateId = '29232cdf-9323-42fd-ade2-1d097af3e4de'; roleDisplayName = 'Exchange Administrator'; memberType = 'Direct'; startDateTime = $now.AddDays(-120); endDateTime = $null }
     )
     $p = {
         param($id, $name, $state, $includeUsers, $excludeUsers, $includeGroups, $excludeGroups, $includeRoles, $includeApps, $clientAppTypes, $includePlatforms, $includeLocations, $excludeLocations, $grants, $operator, $modifiedDaysAgo, $excludePlatforms = @(), $includeUserActions = @(), $signInRiskLevels = @(), $userRiskLevels = @(), $authenticationStrength = '')
@@ -507,6 +557,7 @@ function Get-CASampleData {
         Users = $users
         Groups = $groups
         Roles = $roles
+        EligibleRoleAssignments = $eligible
         Policies = $policies
         SignIns = $signIns
         Warnings = @()
@@ -518,6 +569,20 @@ function Get-CASampleData {
 # ===================================================================================================
 # ANALYSIS ENGINE (pure functions — no Graph calls, fully testable)
 # ===================================================================================================
+
+function Test-CAPhishingResistantMethod {
+    <# True when the registered authentication methods include at least one phishing-resistant method. #>
+    param([string[]]$Methods)
+    $phishingResistant = @(
+        'fido2', 'fido2securitykey', 'windowshelloforbusiness', 'x509certificate',
+        'passkey', 'passkeydevicebound', 'passkeydeviceboundauthenticator', 'passkeydeviceboundwindowshello', 'passkeysynced',
+        'macossecurityenclavekey'
+    )
+    foreach ($m in @($Methods)) {
+        if ($m -and ($phishingResistant -contains ([string]$m).ToLowerInvariant())) { return $true }
+    }
+    return $false
+}
 
 function Test-CAIsBreakGlass {
     param($User)
@@ -652,6 +717,10 @@ function Invoke-CAGapAnalysis {
     }
     $userRoleTemplates = @{}
     $userRoleNames = @{}
+    $userActiveRoleNames = @{}
+    $userEligibleRoleNames = @{}
+    $activeAdminIds = New-Object System.Collections.Generic.HashSet[string]
+    $eligibleAdminIds = New-Object System.Collections.Generic.HashSet[string]
     $adminIds = New-Object System.Collections.Generic.HashSet[string]
     $roleTemplatesKnown = New-Object System.Collections.Generic.HashSet[string]
     foreach ($r in $roles) {
@@ -659,11 +728,40 @@ function Invoke-CAGapAnalysis {
         if ($tid) { $null = $roleTemplatesKnown.Add($tid) }
         foreach ($m in @($r.memberIds)) {
             $mid = [string]$m
+            $null = $activeAdminIds.Add($mid)
             $null = $adminIds.Add($mid)
             if (-not $userRoleTemplates.ContainsKey($mid)) { $userRoleTemplates[$mid] = New-Object System.Collections.Generic.List[string] }
-            if ($tid) { $userRoleTemplates[$mid].Add($tid) }
+            if ($tid -and -not $userRoleTemplates[$mid].Contains($tid)) { $userRoleTemplates[$mid].Add($tid) }
             if (-not $userRoleNames.ContainsKey($mid)) { $userRoleNames[$mid] = New-Object System.Collections.Generic.List[string] }
-            $userRoleNames[$mid].Add([string]$r.displayName)
+            if (-not $userRoleNames[$mid].Contains([string]$r.displayName)) { $userRoleNames[$mid].Add([string]$r.displayName) }
+            if (-not $userActiveRoleNames.ContainsKey($mid)) { $userActiveRoleNames[$mid] = New-Object System.Collections.Generic.List[string] }
+            if (-not $userActiveRoleNames[$mid].Contains([string]$r.displayName)) { $userActiveRoleNames[$mid].Add([string]$r.displayName) }
+        }
+    }
+
+    # PIM eligible role assignments. These users can activate the role, so they are included in admin
+    # coverage, registration and policy-role matching. A principal can be a user or a role-assignable group.
+    $eligibleRoleAssignments = @()
+    if ($Data.EligibleRoleAssignments) { $eligibleRoleAssignments = @($Data.EligibleRoleAssignments) }
+    foreach ($e in $eligibleRoleAssignments) {
+        $principal = [string]$e.principalId
+        if ([string]::IsNullOrWhiteSpace($principal)) { continue }
+        $tid = [string]$e.roleTemplateId
+        if ($tid) { $null = $roleTemplatesKnown.Add($tid) }
+        $rname = if ($e.roleDisplayName) { [string]$e.roleDisplayName } elseif ($tid) { $tid } else { 'Unknown role' }
+        $targets = @()
+        if ($userById.ContainsKey($principal)) { $targets = @($principal) }
+        elseif ($groupById.ContainsKey($principal)) { $targets = @($groupById[$principal].memberIds | ForEach-Object { [string]$_ }) }
+        foreach ($mid in $targets) {
+            if (-not $userById.ContainsKey($mid)) { continue }
+            $null = $eligibleAdminIds.Add($mid)
+            $null = $adminIds.Add($mid)
+            if (-not $userRoleTemplates.ContainsKey($mid)) { $userRoleTemplates[$mid] = New-Object System.Collections.Generic.List[string] }
+            if ($tid -and -not $userRoleTemplates[$mid].Contains($tid)) { $userRoleTemplates[$mid].Add($tid) }
+            if (-not $userRoleNames.ContainsKey($mid)) { $userRoleNames[$mid] = New-Object System.Collections.Generic.List[string] }
+            if (-not $userRoleNames[$mid].Contains($rname)) { $userRoleNames[$mid].Add($rname) }
+            if (-not $userEligibleRoleNames.ContainsKey($mid)) { $userEligibleRoleNames[$mid] = New-Object System.Collections.Generic.List[string] }
+            if (-not $userEligibleRoleNames[$mid].Contains($rname)) { $userEligibleRoleNames[$mid].Add($rname) }
         }
     }
 
@@ -776,24 +874,51 @@ function Invoke-CAGapAnalysis {
     $admins = @($enabledUsers | Where-Object { $adminIds.Contains([string]$_.id) })
     $breakGlassAdmins = @($admins | Where-Object { Test-CAIsBreakGlass -User $_ })
     $regularAdmins = @($admins | Where-Object { -not (Test-CAIsBreakGlass -User $_) })
+    $eligibleOnlyAdmins = @($regularAdmins | Where-Object { -not $activeAdminIds.Contains([string]$_.id) })
     $adminsCovered = @($regularAdmins | Where-Object { $coverageByUser[[string]$_.id].State -eq 'Full' })
     $adminsUncovered = @($regularAdmins | Where-Object { $coverageByUser[[string]$_.id].State -ne 'Full' })
+    $formatAdmin = {
+        param($User)
+        $label = [string]$User.userPrincipalName
+        if (-not $activeAdminIds.Contains([string]$User.id)) { $label = "{0} (PIM eligible)" -f $label }
+        return $label
+    }
+    $adminMix = ''
+    if ($regularAdmins.Count -gt 0) { $adminMix = (" ({0} active, {1} PIM eligible-only)" -f ($regularAdmins.Count - $eligibleOnlyAdmins.Count), $eligibleOnlyAdmins.Count) }
     $bgNote = ''
     if ($breakGlassAdmins.Count -gt 0) { $bgNote = (" Break-glass account(s) excluded from this count: {0}." -f (@($breakGlassAdmins | ForEach-Object { $_.userPrincipalName }) -join ', ')) }
     if ($admins.Count -eq 0) {
-        & $addFinding 'OK' 'Admin Protection' 'Privileged accounts' 'No enabled users hold an active directory role.' 'Review role assignments regularly.'
+        & $addFinding 'OK' 'Admin Protection' 'Privileged accounts' 'No enabled users hold an active or PIM eligible directory role.' 'Review role assignments regularly.'
     } elseif ($adminsUncovered.Count -eq 0) {
-        & $addFinding 'OK' 'Admin Protection' 'Enforced MFA coverage for privileged accounts' ("All {0} non-break-glass admin account(s) are covered by an enforced MFA policy.{1}" -f $regularAdmins.Count, $bgNote) 'Consider phishing-resistant MFA (FIDO2 / certificate-based authentication) for admins.'
+        & $addFinding 'OK' 'Admin Protection' 'Enforced MFA coverage for privileged accounts' ("All {0} non-break-glass admin account(s) are covered by an enforced MFA policy{1}.{2}" -f $regularAdmins.Count, $adminMix, $bgNote) 'Consider phishing-resistant MFA (FIDO2 / certificate-based authentication) for admins.'
     } else {
-        $names = @($adminsUncovered | ForEach-Object { "{0} ({1})" -f $_.userPrincipalName, (($coverageByUser[[string]$_.id]).State) }) -join ', '
-        & $addFinding 'Critical' 'Admin Protection' 'Privileged accounts not covered by enforced MFA' ("{0} of {1} non-break-glass admin account(s) are not fully covered: {2}.{3}" -f $adminsUncovered.Count, $regularAdmins.Count, $names, $bgNote) 'Include all admin roles or an admin group in an enforced MFA + compliant device policy; exclude only dedicated break-glass accounts.'
+        $names = @($adminsUncovered | ForEach-Object { "{0} ({1})" -f (& $formatAdmin $_), (($coverageByUser[[string]$_.id]).State) }) -join ', '
+        & $addFinding 'Critical' 'Admin Protection' 'Privileged accounts not covered by enforced MFA' ("{0} of {1} non-break-glass admin account(s) are not fully covered: {2}. Scope: {3} active, {4} PIM eligible-only.{5}" -f $adminsUncovered.Count, $regularAdmins.Count, $names, ($regularAdmins.Count - $eligibleOnlyAdmins.Count), $eligibleOnlyAdmins.Count, $bgNote) 'Include all admin roles or an admin group in an enforced MFA + compliant device policy; exclude only dedicated break-glass accounts. PIM eligible admins must also be covered so role activation cannot bypass MFA.'
+    }
+    if ($eligibleRoleAssignments.Count -gt 0) {
+        $eligibleNames = @($eligibleRoleAssignments | ForEach-Object {
+                $rname = if ($_.roleDisplayName) { [string]$_.roleDisplayName } else { [string]$_.roleTemplateId }
+                $principal = [string]$_.principalId
+                if ($userById.ContainsKey($principal)) { "{0} -> {1}" -f (& $formatAdmin $userById[$principal]), $rname }
+                elseif ($groupById.ContainsKey($principal)) { "{0} (group) -> {1}" -f $groupById[$principal].displayName, $rname }
+                else { "{0} -> {1}" -f $principal, $rname }
+            }) -join '; '
+        & $addFinding 'OK' 'Admin Protection' 'PIM eligible role assignments' ("{0} PIM eligible role assignment(s): {1}. Eligible admins are included in the admin coverage and registration checks." -f $eligibleRoleAssignments.Count, $eligibleNames) 'Review PIM eligible assignments regularly and apply MFA / phishing-resistant MFA to admin roles.'
     }
     if ($regAvailable) {
         $adminsUnregistered = @($regularAdmins | Where-Object { $_.mfaRegistered -eq $false })
         if ($adminsUnregistered.Count -eq 0) {
-            & $addFinding 'OK' 'Admin Protection' 'Admin MFA registration' ("All {0} non-break-glass admin account(s) are MFA registered." -f $regularAdmins.Count) 'Maintain registration before granting privileged roles.'
+            & $addFinding 'OK' 'Admin Protection' 'Admin MFA registration' ("All {0} non-break-glass admin account(s) are MFA registered{1}." -f $regularAdmins.Count, $adminMix) 'Maintain registration before granting privileged roles.'
         } else {
-            & $addFinding 'Critical' 'Admin Protection' 'Admins without MFA registration' ("Not registered: {0}." -f (@($adminsUnregistered | ForEach-Object { $_.userPrincipalName }) -join ', ')) 'Require MFA registration before role activation and enable the registration campaign.'
+            & $addFinding 'Critical' 'Admin Protection' 'Admins without MFA registration' ("Not registered: {0}." -f (@($adminsUnregistered | ForEach-Object { & $formatAdmin $_ }) -join ', ')) 'Require MFA registration before role activation and enable the registration campaign.'
+        }
+        if ($regularAdmins.Count -gt 0) {
+            $noPrAdmins = @($regularAdmins | Where-Object { $_.phishingResistantRegistered -ne $true })
+            if ($noPrAdmins.Count -eq 0) {
+                & $addFinding 'OK' 'Admin Protection' 'Admin phishing-resistant MFA registration' ("All {0} non-break-glass admin account(s) have a phishing-resistant method registered (FIDO2, Windows Hello for Business, certificate-based authentication or passkey).{1}" -f $regularAdmins.Count, $adminMix) 'Maintain at least two phishing-resistant methods per admin where possible.'
+            } else {
+                & $addFinding 'Warning' 'Admin Protection' 'Admins without phishing-resistant MFA method' ("{0} of {1} non-break-glass admin(s) have no phishing-resistant method registered: {2}." -f $noPrAdmins.Count, $regularAdmins.Count, (@($noPrAdmins | ForEach-Object { & $formatAdmin $_ }) -join ', ')) 'Register FIDO2 security keys, Windows Hello for Business, certificate-based authentication or passkeys for these admins before enforcing the phishing-resistant MFA template.'
+            }
         }
     }
 
@@ -1248,6 +1373,31 @@ function Invoke-CAGapAnalysis {
         & $addFinding 'Warning' 'Microsoft Baseline' 'Security Defaults is enabled' 'Security Defaults is enabled. Conditional Access policies are not evaluated while Security Defaults is on; the baseline statuses and MFA coverage reflect CA policy configuration only.' 'If you need Conditional Access, disable Security Defaults only after enforcing equivalent policies; otherwise Security Defaults provides MFA, legacy-auth block and admin protection.'
     }
 
+    # ---- Admin inventory (active + PIM eligible) --------------------------------------------------
+    $adminRows = @(foreach ($adm in ($admins | Sort-Object displayName)) {
+            $uid = [string]$adm.id
+            $isActive = $activeAdminIds.Contains($uid)
+            $isEligible = $eligibleAdminIds.Contains($uid)
+            $assignment = if ($isActive -and $isEligible) { 'Active + PIM eligible' } elseif ($isEligible) { 'PIM eligible' } else { 'Active' }
+            $roleParts = @()
+            if ($isActive -and $userActiveRoleNames.ContainsKey($uid)) { $roleParts += @($userActiveRoleNames[$uid]) }
+            if ($isEligible -and $userEligibleRoleNames.ContainsKey($uid)) {
+                foreach ($rn in @($userEligibleRoleNames[$uid])) { $roleParts += ("{0} (eligible)" -f $rn) }
+            }
+            $cov = if ($coverageByUser.ContainsKey($uid)) { $coverageByUser[$uid].State } else { 'None' }
+            [PSCustomObject]@{
+                DisplayName       = [string]$adm.displayName
+                UserPrincipalName = [string]$adm.userPrincipalName
+                Assignment        = $assignment
+                Roles             = if ($roleParts.Count -gt 0) { $roleParts -join ', ' } else { '' }
+                Coverage          = $cov
+                MfaRegistered     = if ($null -eq $adm.mfaRegistered) { 'Unknown' } elseif ($adm.mfaRegistered) { 'Yes' } else { 'No' }
+                PhishingResistant = if ($null -eq $adm.phishingResistantRegistered) { 'Unknown' } elseif ($adm.phishingResistantRegistered) { 'Yes' } else { 'No' }
+            }
+        })
+    $adminsPimEligibleCount = @($regularAdmins | Where-Object { $eligibleAdminIds.Contains([string]$_.id) }).Count
+    $adminsPhishingResistantCount = if ($regAvailable) { @($regularAdmins | Where-Object { $_.phishingResistantRegistered -eq $true }).Count } else { 0 }
+
     # ---- Summary ----------------------------------------------------------------------------------
     $crit = @($findings | Where-Object { $_.Status -eq 'Critical' }).Count
     $warn = @($findings | Where-Object { $_.Status -eq 'Warning' }).Count
@@ -1261,6 +1411,9 @@ function Invoke-CAGapAnalysis {
         AdminsTotal          = $regularAdmins.Count
         AdminsCovered        = $adminsCovered.Count
         BreakGlassAdmins     = $breakGlassAdmins.Count
+        AdminsEligibleOnly   = $eligibleOnlyAdmins.Count
+        AdminsPimEligible    = $adminsPimEligibleCount
+        AdminsPhishingResistant = $adminsPhishingResistantCount
         MfaCoveredUsers      = $mfaCovered.Count
         MfaCoveredPercent    = $mfaCoveredPercent
         MfaPartialUsers      = $mfaPartial.Count
@@ -1304,6 +1457,7 @@ function Invoke-CAGapAnalysis {
         Summary           = $summary
         Findings          = $findings.ToArray()
         Baseline          = $baseline.ToArray()
+        Admins            = @($adminRows)
         Policies          = @($policyRows)
         UncoveredUsers    = @($uncoveredUsers | Sort-Object @{ Expression = { if ($_.IsAdmin -eq 'Yes') { 0 } else { 1 } } }, DisplayName)
         UnregisteredUsers = @($unregisteredUsers | Sort-Object DisplayName | ForEach-Object {
@@ -1339,8 +1493,12 @@ function ConvertTo-CAStatusClass {
     param([string]$Status)
     switch ($Status) {
         'Critical' { return 'critical' }
+        'Not configured' { return 'critical' }
         'Warning' { return 'warning' }
+        'Partial' { return 'warning' }
+        'Report-only' { return 'warning' }
         'OK' { return 'ok' }
+        'Enforced' { return 'ok' }
         default { return 'info' }
     }
 }
@@ -1378,7 +1536,7 @@ function ConvertTo-CAHtmlReport {
 
     $cards = @(
         @{ Label = 'MFA Coverage'; Value = ("{0}%" -f $s.MfaCoveredPercent); Sub = ("{0} of {1} enabled members covered" -f $s.MfaCoveredUsers, $s.EnabledMembers); Class = if ($s.MfaCoveredPercent -ge $t.MfaGoodPercent) { 'ok' } elseif ($s.MfaCoveredPercent -ge $t.MfaWarnPercent) { 'warning' } else { 'critical' } }
-        @{ Label = 'Admin Protection'; Value = ("{0} / {1}" -f $s.AdminsCovered, $s.AdminsTotal); Sub = ("{0} break-glass admin(s)" -f $s.BreakGlassAdmins); Class = if ($s.AdminsCovered -eq $s.AdminsTotal) { 'ok' } else { 'critical' } }
+        @{ Label = 'Admin Protection'; Value = ("{0} / {1}" -f $s.AdminsCovered, $s.AdminsTotal); Sub = ("{0} PIM eligible · {1} break-glass admin(s)" -f $s.AdminsPimEligible, $s.BreakGlassAdmins); Class = if ($s.AdminsCovered -eq $s.AdminsTotal) { 'ok' } else { 'critical' } }
         @{ Label = 'Legacy Authentication'; Value = $s.LegacyStatus; Sub = ("{0} successful legacy sign-in(s)" -f $s.LegacySignIns); Class = $legacyClass }
         @{ Label = 'Conditional Access Policies'; Value = ("{0}" -f $s.PoliciesEnabled); Sub = ("{0} enabled · {1} report-only · {2} disabled" -f $s.PoliciesEnabled, $s.PoliciesReportOnly, $s.PoliciesDisabled); Class = 'info' }
         @{ Label = 'Uncovered Accounts'; Value = ("{0}" -f $s.UncoveredCount); Sub = ("{0} not MFA registered" -f @($Report.UnregisteredUsers).Count); Class = if ($s.UncoveredCount -eq 0) { 'ok' } else { 'warning' } }
@@ -1392,6 +1550,7 @@ function ConvertTo-CAHtmlReport {
 
     $baselineHtml = ConvertTo-CAHtmlTable -Columns @('Category', 'Template', 'Status', 'Detail', 'Recommendation') -Rows $Report.Baseline -EmptyText 'No baseline evaluation available.'
     $findingsHtml = ConvertTo-CAHtmlTable -Columns @('Status', 'Section', 'Check', 'Detail', 'Remediation') -Rows $Report.Findings -EmptyText 'No findings.'
+    $adminsHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'Assignment', 'Roles', 'Coverage', 'MfaRegistered', 'PhishingResistant') -Rows $Report.Admins -EmptyText 'No enabled privileged accounts found.'
     $uncoveredHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'Type', 'IsAdmin', 'Roles', 'Coverage', 'Reason') -Rows $Report.UncoveredUsers -EmptyText 'Every enabled account is covered by an enforced MFA policy.'
     $unregisteredHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'IsAdmin') -Rows $Report.UnregisteredUsers -EmptyText 'No unregistered accounts (or registration data unavailable).'
     $policiesHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') -Rows $Report.Policies -EmptyText 'No Conditional Access policies found.'
@@ -1444,6 +1603,7 @@ function ConvertTo-CAHtmlReport {
   <div class="cards">$($cardsHtml.ToString())</div>
   <section><h2>Microsoft Baseline &mdash; Recommended Conditional Access Templates</h2><p class="muted">Status of Microsoft's recommended Conditional Access policy templates (Secure foundation, Zero Trust, Protect administrator). Statuses: Enforced / Partial / Report-only / Not configured.</p>$baselineHtml</section>
   <section><h2>Findings &amp; Remediation</h2>$findingsHtml</section>
+  <section><h2>Privileged Accounts (active + PIM eligible)</h2><p class="muted">Active role holders come from /directoryRoles; PIM eligible assignments come from /roleManagement/directory/roleEligibilityScheduleInstances. Phishing-resistant = FIDO2, Windows Hello for Business, certificate-based authentication or passkey.</p>$adminsHtml</section>
   <section><h2>Uncovered Accounts (not fully covered by an enforced MFA policy)</h2>$uncoveredHtml</section>
   <section><h2>MFA Not Registered</h2>$unregisteredHtml</section>
   <section><h2>Conditional Access Policies</h2>$policiesHtml</section>
@@ -1499,6 +1659,7 @@ function ConvertTo-CAMarkdownReport {
 
     & $appendTable 'Microsoft Baseline (Recommended Conditional Access Templates)' $Report.Baseline @('Category', 'Template', 'Status', 'Detail', 'Recommendation') 'No baseline evaluation available.'
     & $appendTable 'Findings & Remediation' $Report.Findings @('Status', 'Section', 'Check', 'Detail', 'Remediation') 'No findings.'
+    & $appendTable 'Privileged Accounts (active + PIM eligible)' $Report.Admins @('DisplayName', 'UserPrincipalName', 'Assignment', 'Roles', 'Coverage', 'MfaRegistered', 'PhishingResistant') 'No enabled privileged accounts found.'
     & $appendTable 'Uncovered Accounts' $Report.UncoveredUsers @('DisplayName', 'UserPrincipalName', 'Type', 'IsAdmin', 'Roles', 'Coverage', 'Reason') 'Every enabled account is covered by an enforced MFA policy.'
     & $appendTable 'MFA Not Registered' $Report.UnregisteredUsers @('DisplayName', 'UserPrincipalName', 'IsAdmin') 'No unregistered accounts (or registration data unavailable).'
     & $appendTable 'Conditional Access Policies' $Report.Policies @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') 'No Conditional Access policies found.'
@@ -1798,6 +1959,19 @@ $mainXaml = @'
           </DataGrid.Columns>
         </DataGrid>
       </TabItem>
+      <TabItem Header="Privileged Accounts">
+        <DataGrid x:Name="AdminsGrid">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Display name" Binding="{Binding DisplayName}" Width="170"/>
+            <DataGridTextColumn Header="UPN" Binding="{Binding UserPrincipalName}" Width="210"/>
+            <DataGridTextColumn Header="Assignment" Binding="{Binding Assignment}" Width="120"/>
+            <DataGridTextColumn Header="Roles" Binding="{Binding Roles}" Width="230"/>
+            <DataGridTextColumn Header="MFA coverage" Binding="{Binding Coverage}" Width="95"/>
+            <DataGridTextColumn Header="MFA registered" Binding="{Binding MfaRegistered}" Width="100"/>
+            <DataGridTextColumn Header="Phishing-resistant" Binding="{Binding PhishingResistant}" Width="115"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
       <TabItem Header="Uncovered Accounts">
         <DataGrid x:Name="UncoveredGrid">
           <DataGrid.Columns>
@@ -1876,7 +2050,7 @@ $controlNames = @(
     'CardAdmin', 'CardAdminValue', 'CardAdminSub',
     'CardLegacy', 'CardLegacyValue', 'CardLegacySub', 'CardPolicy', 'CardPolicyValue', 'CardPolicySub',
     'CardUncovered', 'CardUncoveredValue', 'CardUncoveredSub', 'CardFindings', 'CardFindingsValue', 'CardFindingsSub',
-    'MainTabs', 'FindingsGrid', 'BaselineGrid', 'UncoveredGrid', 'UnregisteredGrid', 'PoliciesGrid', 'LegacyGrid', 'LogBox'
+    'MainTabs', 'FindingsGrid', 'BaselineGrid', 'AdminsGrid', 'UncoveredGrid', 'UnregisteredGrid', 'PoliciesGrid', 'LegacyGrid', 'LogBox'
 )
 foreach ($controlName in $controlNames) {
     $control = $window.FindName($controlName)
@@ -1897,7 +2071,7 @@ $script:Timer = $null
 $workerFunctionNames = @(
     'Get-CAErrorText', 'Write-CALog', 'Initialize-CAWorker', 'Connect-CAGraph', 'Get-CAGraphCollection',
     'ConvertTo-CANormalizedPolicy', 'Get-CALiveData', 'Get-CASampleData', 'Test-CAIsBreakGlass',
-    'Get-CAPolicyUserMatch', 'Test-CAPolicyGrantsMfa', 'Test-CAPolicyIsPhishingResistant', 'Test-CAPolicyFullScope', 'Get-CAPolicyDisplayState', 'Invoke-CAGapAnalysis',
+    'Get-CAPolicyUserMatch', 'Test-CAPhishingResistantMethod', 'Test-CAPolicyGrantsMfa', 'Test-CAPolicyIsPhishingResistant', 'Test-CAPolicyFullScope', 'Get-CAPolicyDisplayState', 'Invoke-CAGapAnalysis',
     'ConvertTo-CAHtmlText', 'ConvertTo-CAStatusClass', 'ConvertTo-CAHtmlTable', 'ConvertTo-CAHtmlReport',
     'ConvertTo-CAMarkdownReport', 'Export-CAReport'
 )
@@ -2003,7 +2177,7 @@ function Update-CAUiFromSync {
     Set-CACardState -Border $script:CardBaseline -State $baselineState
 
     $script:CardAdminValue.Text = ("{0} / {1}" -f $sum.AdminsCovered, $sum.AdminsTotal)
-    $script:CardAdminSub.Text = ("{0} break-glass admin(s)" -f $sum.BreakGlassAdmins)
+    $script:CardAdminSub.Text = ("{0} PIM eligible · {1} break-glass admin(s)" -f $sum.AdminsPimEligible, $sum.BreakGlassAdmins)
     Set-CACardState -Border $script:CardAdmin -State $(if ($sum.AdminsCovered -eq $sum.AdminsTotal) { 'ok' } else { 'critical' })
 
     $script:CardLegacyValue.Text = [string]$sum.LegacyStatus
@@ -2027,6 +2201,7 @@ function Update-CAUiFromSync {
 
     $script:FindingsGrid.ItemsSource = @($report.Findings)
     $script:BaselineGrid.ItemsSource = @($report.Baseline)
+    $script:AdminsGrid.ItemsSource = @($report.Admins)
     $script:UncoveredGrid.ItemsSource = @($report.UncoveredUsers)
     $script:UnregisteredGrid.ItemsSource = @($report.UnregisteredUsers)
     $script:PoliciesGrid.ItemsSource = @($report.Policies)
