@@ -15,11 +15,18 @@
       * Policies with no assignments, stale policies, broken group/user references
       * Exclusions of non-break-glass admins, block-all policies, guest coverage
       * Successful legacy-auth sign-ins and sign-ins that only matched report-only policies
+      * Named locations and trusted-location exclusions behind partial coverage
+      * Per-workload MFA coverage for Exchange Online, SharePoint/OneDrive, Teams, Azure management,
+        Microsoft Admin Portals and Microsoft Graph
+      * Report-only policy impact estimates from successful sign-ins (users and apps)
+      * Drift against the previous report in the output folder (new, resolved, changed, unchanged findings)
 
-    The window shows dashboard cards, a findings table with remediation, uncovered/unregistered users,
-    the policy inventory and sign-in evidence. Reports can be exported to HTML, Markdown, CSV and JSON.
+    The window shows dashboard cards, a findings table with filters, Microsoft baseline, workload coverage,
+    report-only impact, named locations, drift, uncovered/unregistered users, the policy inventory and
+    sign-in evidence. Reports can be exported to HTML, Markdown, CSV, JSON and a remediation plan.
 
     Sample mode runs the same analysis against built-in fictitious data with no tenant connection.
+    Unattended/scheduled mode runs app-only (certificate or client secret) and can post a summary to Teams.
 
 .PARAMETER OutputDirectory
     Folder where exported reports are written. Defaults to .\Reports next to the script.
@@ -30,24 +37,57 @@
 .PARAMETER SelfTest
     Runs the built-in sample analysis and writes the exports to -OutputDirectory without opening the window.
 
+.PARAMETER Unattended
+    Runs headless for scheduled tasks / Azure Automation. Requires -TenantId and app-only credentials
+    (-ClientId with -CertificateThumbprint or -ClientSecret / CAGAP_CLIENT_SECRET).
+
+.PARAMETER TenantId
+    Tenant ID or domain for unattended app-only authentication.
+
+.PARAMETER ClientId
+    Application (client) ID for unattended app-only authentication.
+
+.PARAMETER CertificateThumbprint
+    Certificate thumbprint for app-only authentication (current user or local machine certificate store).
+
+.PARAMETER ClientSecret
+    Client secret for app-only authentication. Prefer the CAGAP_CLIENT_SECRET environment variable.
+
+.PARAMETER TeamsWebhookUrl
+    Optional Microsoft Teams incoming webhook URL for an unattended run summary. Also read from
+    CAGAP_TEAMS_WEBHOOK. No webhook is posted unless this is supplied.
+
 .NOTES
-    Version : 1.0.0
-    Requires: Windows PowerShell 5.1+ or PowerShell 7+ (Windows, STA thread)
+    Version : 1.2.0
+    Requires: Windows PowerShell 5.1+ or PowerShell 7+ (Windows, STA thread for the GUI)
     Module  : Microsoft.Graph.Authentication (2.x)
 
-    Required Microsoft Graph delegated permissions (all read-only):
+    Required Microsoft Graph delegated permissions (all read-only for the GUI):
         Policy.Read.All, User.Read.All, Group.Read.All, Directory.Read.All,
         RoleManagement.Read.Directory, AuditLog.Read.All
+    For app-only unattended runs, grant the equivalent application permissions and Reports.Read.All
+    (for authentication-method registration details). Teams webhook posting is outbound only and never
+    writes to Entra ID or Conditional Access.
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputDirectory,
     [switch]$ValidateOnly,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$Unattended,
+    [string]$TenantId,
+    [string]$ClientId,
+    [string]$CertificateThumbprint,
+    [string]$ClientSecret,
+    [string]$TeamsWebhookUrl,
+    [int]$MfaGoodPercent = 90,
+    [int]$MfaWarnPercent = 60,
+    [int]$StalePolicyDays = 180,
+    [int]$SignInDays = 7
 )
 
-$script:ToolVersion = '1.1.0'
+$script:ToolVersion = '1.2.0'
 $script:RequiredGraphScopes = @(
     'Policy.Read.All',
     'User.Read.All',
@@ -58,6 +98,31 @@ $script:RequiredGraphScopes = @(
 )
 $script:BreakGlassPattern = '(break.?glass|emergency|break.?fix)'
 $script:LegacyClientApps = @('IMAP4', 'POP3', 'SMTP', 'Authenticated SMTP', 'Other clients', 'Exchange ActiveSync')
+$script:WorkloadDefinitions = @(
+    [PSCustomObject]@{ Name = 'Exchange Online'; AppIds = @('00000002-0000-0ff1-ce00-000000000000') }
+    [PSCustomObject]@{ Name = 'SharePoint Online / OneDrive'; AppIds = @('00000003-0000-0ff1-ce00-000000000000') }
+    [PSCustomObject]@{ Name = 'Microsoft Teams'; AppIds = @('cc15fd57-2c6c-4117-a88c-83b1d56b4bbe', '1fec8e78-bce4-4aaf-ab1b-5451cc387264') }
+    [PSCustomObject]@{ Name = 'Azure management'; AppIds = @('797f4846-ba00-4fd7-ba43-dac1f8f63013') }
+    [PSCustomObject]@{ Name = 'Microsoft Admin Portals'; AppIds = @('c44b4083-3bb0-49c1-b47d-974e53cbdf3c', 'MicrosoftAdminPortals', '497effe9-df71-4043-a8bb-14cf78c4b63b', '00000006-0000-0ff1-ce00-000000000000', '80ccca67-54bd-44ab-8625-4b79c4dc7775') }
+    [PSCustomObject]@{ Name = 'Microsoft Graph'; AppIds = @('00000003-0000-0000-c000-000000000000') }
+)
+
+function Get-CAWorkloadDefinition {
+    <# Built-in workload matrix definitions (self-contained so the worker runspace has them too). #>
+    return @(
+        [PSCustomObject]@{ Name = 'Exchange Online'; AppIds = @('00000002-0000-0ff1-ce00-000000000000') }
+        [PSCustomObject]@{ Name = 'SharePoint Online / OneDrive'; AppIds = @('00000003-0000-0ff1-ce00-000000000000') }
+        [PSCustomObject]@{ Name = 'Microsoft Teams'; AppIds = @('cc15fd57-2c6c-4117-a88c-83b1d56b4bbe', '1fec8e78-bce4-4aaf-ab1b-5451cc387264') }
+        [PSCustomObject]@{ Name = 'Azure management'; AppIds = @('797f4846-ba00-4fd7-ba43-dac1f8f63013') }
+        [PSCustomObject]@{ Name = 'Microsoft Admin Portals'; AppIds = @('c44b4083-3bb0-49c1-b47d-974e53cbdf3c', 'MicrosoftAdminPortals', '497effe9-df71-4043-a8bb-14cf78c4b63b', '00000006-0000-0ff1-ce00-000000000000', '80ccca67-54bd-44ab-8625-4b79c4dc7775') }
+        [PSCustomObject]@{ Name = 'Microsoft Graph'; AppIds = @('00000003-0000-0000-c000-000000000000') }
+    )
+}
+
+function Get-CARequiredGraphScope {
+    <# Delegated read-only scopes required by the interactive GUI (self-contained for the worker runspace). #>
+    return @('Policy.Read.All', 'User.Read.All', 'Group.Read.All', 'Directory.Read.All', 'RoleManagement.Read.Directory', 'AuditLog.Read.All')
+}
 
 # ===================================================================================================
 # LOGGING AND ERROR HELPERS
@@ -89,6 +154,9 @@ function Write-CALog {
         Message  = $Message
     }
     if ($Sync -and $Sync.LogQueue) { $Sync.LogQueue.Enqueue($entry) }
+    if ($Sync -and $Sync.Headless) {
+        Write-Host ("[{0}] [{1}] [{2}] {3}" -f $entry.Time, $entry.Level, $entry.Category, $entry.Message)
+    }
 }
 
 function Initialize-CAWorker {
@@ -104,9 +172,97 @@ function Initialize-CAWorker {
 # GRAPH CONNECTION AND LIVE DATA COLLECTION
 # ===================================================================================================
 
+function Get-CAGraphRetryDelay {
+    <# Returns the delay in milliseconds before retrying a throttled/transient Graph call. #>
+    param($ErrorRecord, [int]$Attempt = 1, [int]$BaseDelayMs = 500, [int]$MaxDelaySeconds = 60)
+    $retryAfter = $null
+    try {
+        if ($ErrorRecord -and $ErrorRecord.Exception -and $ErrorRecord.Exception.Response) {
+            $resp = $ErrorRecord.Exception.Response
+            if ($resp.Headers) {
+                $ra = $resp.Headers.RetryAfter
+                if ($ra) {
+                    if ($ra.Delta) { $retryAfter = [double]$ra.Delta.TotalSeconds }
+                    elseif ($ra.Date) { $retryAfter = ($ra.Date - [datetime]::UtcNow).TotalSeconds }
+                }
+                if ($null -eq $retryAfter) {
+                    $raw = $null
+                    if ($resp.Headers.TryGetValues('Retry-After', [ref]$raw)) {
+                        foreach ($v in @($raw)) {
+                            $parsed = 0.0
+                            if ([double]::TryParse([string]$v, [ref]$parsed)) { $retryAfter = $parsed; break }
+                        }
+                    }
+                }
+            }
+        }
+    } catch { }
+    if ($null -eq $retryAfter) {
+        $msg = Get-CAErrorText $ErrorRecord
+        if ($msg -match '(?i)retry[- ]after[:= ]+(\d+)') { $retryAfter = [double]$Matches[1] }
+    }
+    if ($null -eq $retryAfter) {
+        $retryAfter = ($BaseDelayMs / 1000.0) * [math]::Pow(2, [math]::Max(0, $Attempt - 1))
+    }
+    if ($retryAfter -lt 0) { $retryAfter = 0 }
+    if ($retryAfter -gt $MaxDelaySeconds) { $retryAfter = $MaxDelaySeconds }
+    $ms = [int][math]::Ceiling($retryAfter * 1000)
+    if ($ms -lt 1) { $ms = 1 }
+    return $ms
+}
+
+function Test-CATransientGraphError {
+    <# True for throttling (429) and transient 5xx/network errors that are safe to retry for read-only calls. #>
+    param($ErrorRecord)
+    $status = $null
+    try {
+        if ($ErrorRecord -and $ErrorRecord.Exception -and $ErrorRecord.Exception.Response -and $ErrorRecord.Exception.Response.StatusCode) {
+            $status = [int]$ErrorRecord.Exception.Response.StatusCode
+        }
+    } catch { }
+    if ($null -ne $status -and $status -in @(408, 429, 500, 502, 503, 504)) { return $true }
+    $msg = Get-CAErrorText $ErrorRecord
+    if ($msg -match '(?i)(\b429\b|TooManyRequests|throttl|ServiceUnavailable|\b503\b|\b504\b|GatewayTimeout|temporarily unavailable|connection (was )?closed|timed out|timeout)') { return $true }
+    return $false
+}
+
+function Invoke-CAGraphRequest {
+    <# Single read-only Graph request with Retry-After / exponential-backoff retry for 429 and transient failures. #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [string]$Method = 'GET',
+        [int]$MaxRetries = 5,
+        [int]$BaseDelayMs = 500,
+        [int]$MaxDelaySeconds = 60,
+        [switch]$NoRetry,
+        $Sync
+    )
+    $attempt = 0
+    while ($true) {
+        try {
+            return (Invoke-MgGraphRequest -Method $Method -Uri $Uri -ErrorAction Stop)
+        } catch {
+            $attempt++
+            if ($NoRetry -or $attempt -gt $MaxRetries -or -not (Test-CATransientGraphError -ErrorRecord $_)) { throw }
+            $delayMs = Get-CAGraphRetryDelay -ErrorRecord $_ -Attempt $attempt -BaseDelayMs $BaseDelayMs -MaxDelaySeconds $MaxDelaySeconds
+            if ($Sync) { Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message ("Graph request throttled/transient (attempt {0}/{1}); retrying in {2} ms: {3}" -f $attempt, $MaxRetries, $delayMs, $Uri) }
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+}
+
 function Connect-CAGraph {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Sync, [string]$TenantId)
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingConvertToSecureStringWithPlainText', '', Justification = 'App-only client secret is supplied at runtime by the operator via -ClientSecret or the CAGAP_CLIENT_SECRET environment variable.')]
+    param(
+        [Parameter(Mandatory)]$Sync,
+        [string]$TenantId,
+        [string]$ClientId,
+        [string]$CertificateThumbprint,
+        [string]$ClientSecret,
+        [switch]$AppOnly
+    )
 
     $Sync.Busy = $true
     $Sync.Status = 'Connecting to Microsoft Graph...'
@@ -115,8 +271,25 @@ function Connect-CAGraph {
             throw 'Microsoft.Graph.Authentication is not installed. Install-Module Microsoft.Graph.Authentication -Scope CurrentUser'
         }
         Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
-        $connectParams = @{ Scopes = $script:RequiredGraphScopes; NoWelcome = $true }
-        if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $connectParams['TenantId'] = $TenantId.Trim() }
+        $requiredScopes = @(Get-CARequiredGraphScope)
+        $useAppOnly = ($AppOnly -or -not [string]::IsNullOrWhiteSpace($ClientId))
+        if ($useAppOnly) {
+            if ([string]::IsNullOrWhiteSpace($TenantId)) { throw 'TenantId is required for app-only (unattended) authentication.' }
+            if ([string]::IsNullOrWhiteSpace($ClientId)) { throw 'ClientId is required for app-only (unattended) authentication.' }
+            $connectParams = @{ TenantId = $TenantId.Trim(); NoWelcome = $true }
+            if (-not [string]::IsNullOrWhiteSpace($CertificateThumbprint)) {
+                $connectParams['ClientId'] = $ClientId.Trim()
+                $connectParams['CertificateThumbprint'] = $CertificateThumbprint.Trim()
+            } elseif (-not [string]::IsNullOrWhiteSpace($ClientSecret)) {
+                $secureSecret = ConvertTo-SecureString -String $ClientSecret -AsPlainText -Force
+                $connectParams['ClientSecretCredential'] = New-Object System.Management.Automation.PSCredential($ClientId.Trim(), $secureSecret)
+            } else {
+                throw 'App-only authentication requires -CertificateThumbprint or -ClientSecret (or CAGAP_CLIENT_SECRET).'
+            }
+        } else {
+            $connectParams = @{ Scopes = $requiredScopes; NoWelcome = $true }
+            if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $connectParams['TenantId'] = $TenantId.Trim() }
+        }
         Connect-MgGraph @connectParams -ErrorAction Stop
         $ctx = Get-MgContext
         if (-not $ctx) { throw 'Connect-MgGraph returned no context.' }
@@ -125,17 +298,27 @@ function Connect-CAGraph {
         $Sync.GraphAccount = [string]$ctx.Account
         $Sync.GraphTenantId = [string]$ctx.TenantId
         $Sync.GraphScopes = @($ctx.Scopes)
-        $missing = @($script:RequiredGraphScopes | Where-Object { $_ -notin @($ctx.Scopes) })
-        $Sync.MissingScopes = $missing
+        $Sync.GraphAppOnly = [bool]$useAppOnly
+        if (-not $useAppOnly) {
+            $missing = @($requiredScopes | Where-Object { $_ -notin @($ctx.Scopes) })
+            $Sync.MissingScopes = $missing
+        } else {
+            $missing = @()
+            $Sync.MissingScopes = @()
+        }
 
-        Write-CALog -Sync $Sync -Level 'OK' -Category 'Connect' -Message ("Connected to Microsoft Graph as {0} (tenant {1})." -f $ctx.Account, $ctx.TenantId)
-        Write-CALog -Sync $Sync -Level 'INFO' -Category 'Permissions' -Message ("Delegated scopes: {0}" -f (@($ctx.Scopes) -join ', '))
-        if ($missing.Count -gt 0) {
-            Write-CALog -Sync $Sync -Level 'WARN' -Category 'Permissions' -Message ("Missing required scopes: {0}. Some sections may be skipped." -f ($missing -join ', '))
+        Write-CALog -Sync $Sync -Level 'OK' -Category 'Connect' -Message ("Connected to Microsoft Graph as {0} (tenant {1}){2}." -f $ctx.Account, $ctx.TenantId, $(if ($useAppOnly) { ' using app-only authentication' } else { '' }))
+        if ($useAppOnly) {
+            Write-CALog -Sync $Sync -Level 'INFO' -Category 'Permissions' -Message 'App-only authentication in use; delegated scope validation skipped. Ensure application permissions are consented.'
+        } else {
+            Write-CALog -Sync $Sync -Level 'INFO' -Category 'Permissions' -Message ("Delegated scopes: {0}" -f (@($ctx.Scopes) -join ', '))
+            if ($missing.Count -gt 0) {
+                Write-CALog -Sync $Sync -Level 'WARN' -Category 'Permissions' -Message ("Missing required scopes: {0}. Some sections may be skipped." -f ($missing -join ', '))
+            }
         }
 
         try {
-            $org = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName,id' -ErrorAction Stop
+            $org = Invoke-CAGraphRequest -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName,id' -Sync $Sync
             $orgValue = @($org.value)
             if ($orgValue.Count -gt 0) {
                 $Sync.TenantName = [string]$orgValue[0].displayName
@@ -155,13 +338,33 @@ function Connect-CAGraph {
 }
 
 function Get-CAGraphCollection {
-    <# Reads a Graph collection, following @odata.nextLink paging. #>
+    <# Reads a Graph collection, following @odata.nextLink paging, with Retry-After/throttle retry on each page. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$Uri, [int]$MaxItems = 50000)
+    param(
+        [Parameter(Mandatory)][string]$Uri,
+        [int]$MaxItems = 50000,
+        [int]$MaxRetries = 5,
+        [int]$BaseDelayMs = 500,
+        [int]$MaxDelaySeconds = 60,
+        [switch]$NoRetry,
+        $Sync
+    )
     $items = New-Object System.Collections.Generic.List[object]
     $next = $Uri
     while ($next -and $items.Count -lt $MaxItems) {
-        $resp = Invoke-MgGraphRequest -Method GET -Uri $next -ErrorAction Stop
+        $attempt = 0
+        while ($true) {
+            try {
+                $resp = Invoke-MgGraphRequest -Method GET -Uri $next -ErrorAction Stop
+                break
+            } catch {
+                $attempt++
+                if ($NoRetry -or $attempt -gt $MaxRetries -or -not (Test-CATransientGraphError -ErrorRecord $_)) { throw }
+                $delayMs = Get-CAGraphRetryDelay -ErrorRecord $_ -Attempt $attempt -BaseDelayMs $BaseDelayMs -MaxDelaySeconds $MaxDelaySeconds
+                if ($Sync) { Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message ("Graph collection throttled/transient (attempt {0}/{1}); retrying in {2} ms." -f $attempt, $MaxRetries, $delayMs) }
+                Start-Sleep -Milliseconds $delayMs
+            }
+        }
         if ($null -eq $resp) { break }
         $value = $null
         if ($resp -is [System.Collections.IDictionary]) {
@@ -249,7 +452,7 @@ function ConvertTo-CANormalizedPolicy {
 function Get-CALiveData {
     <# Collects everything the analyser needs from Graph into a normalised hashtable. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Sync, [int]$SignInDays = 7)
+    param([Parameter(Mandatory)]$Sync, [int]$SignInDays = 7, [int]$GroupDelayMs = 40)
 
     $Sync.Busy = $true
     $Sync.Status = 'Collecting tenant data...'
@@ -261,6 +464,7 @@ function Get-CALiveData {
         Groups    = @()
         Roles     = @()
         EligibleRoleAssignments = @()
+        NamedLocations = @()
         Policies  = @()
         SignIns   = @()
         Warnings  = @()
@@ -270,7 +474,7 @@ function Get-CALiveData {
     try {
         Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading Conditional Access policies...'
         try {
-            $rawPolicies = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies'
+            $rawPolicies = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' -Sync $Sync
             $data.Policies = @($rawPolicies | ForEach-Object { ConvertTo-CANormalizedPolicy -Policy $_ })
             Write-CALog -Sync $Sync -Level 'OK' -Category 'Collect' -Message ("Collected {0} Conditional Access polic(ies)." -f @($data.Policies).Count)
         } catch {
@@ -279,7 +483,7 @@ function Get-CALiveData {
         }
 
         try {
-            $sdResp = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/policies/identitySecurityDefaultsEnforcementPolicy' -ErrorAction Stop
+            $sdResp = Invoke-CAGraphRequest -Uri 'https://graph.microsoft.com/v1.0/policies/identitySecurityDefaultsEnforcementPolicy' -Sync $Sync
             $sdValue = $null
             if ($sdResp -is [System.Collections.IDictionary]) { $sdValue = $sdResp['isEnabled'] } else { $sdValue = $sdResp.isEnabled }
             if ($null -ne $sdValue) {
@@ -291,13 +495,43 @@ function Get-CALiveData {
             $warnings.Add($msg); Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message $msg
         }
 
+        Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading named locations...'
+        try {
+            $rawLocations = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/namedLocations' -Sync $Sync
+            $locationList = New-Object System.Collections.Generic.List[object]
+            foreach ($loc in $rawLocations) {
+                $ipRanges = New-Object System.Collections.Generic.List[string]
+                foreach ($range in @($loc.ipRanges)) {
+                    if ($null -eq $range) { continue }
+                    if ($range.cidrAddress) { $ipRanges.Add([string]$range.cidrAddress) }
+                    elseif ($range.ipAddress) { $ipRanges.Add([string]$range.ipAddress) }
+                }
+                $countries = @()
+                if ($loc.countriesAndRegions) { $countries = @($loc.countriesAndRegions | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
+                $locationList.Add([PSCustomObject]@{
+                        id                                 = [string]$loc.id
+                        displayName                        = [string]$loc.displayName
+                        type                               = [string]$loc.type
+                        isTrusted                          = [bool]$loc.isTrusted
+                        ipRanges                           = @($ipRanges.ToArray())
+                        countriesAndRegions                = @($countries)
+                        includeUnknownCountriesAndRegions  = [bool]$loc.includeUnknownCountriesAndRegions
+                    })
+            }
+            $data.NamedLocations = $locationList.ToArray()
+            Write-CALog -Sync $Sync -Level 'OK' -Category 'Collect' -Message ("Collected {0} named location(s)." -f $locationList.Count)
+        } catch {
+            $msg = "Named locations unavailable: $(Get-CAErrorText $_)"
+            $warnings.Add($msg); Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message $msg
+        }
+
         Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading users...'
         try {
-            $rawUsers = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled,userType,onPremisesSyncEnabled&$top=999'
+            $rawUsers = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/users?$select=id,displayName,userPrincipalName,accountEnabled,userType,onPremisesSyncEnabled&$top=999' -Sync $Sync
             $regByUpn = @{}
             $regAvailable = $false
             try {
-                $regs = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/reports/authenticationMethods/userRegistrationDetails?$top=999'
+                $regs = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/reports/authenticationMethods/userRegistrationDetails?$top=999' -Sync $Sync
                 foreach ($r in $regs) {
                     if ($r.userPrincipalName) { $regByUpn[([string]$r.userPrincipalName).ToLowerInvariant()] = $r }
                 }
@@ -334,16 +568,19 @@ function Get-CALiveData {
 
         Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading groups and members...'
         try {
-            $rawGroups = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,groupTypes,membershipRule&$top=999'
+            $rawGroups = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$select=id,displayName,groupTypes,membershipRule&$top=999' -Sync $Sync
             $groupList = New-Object System.Collections.Generic.List[object]
+            $groupIndex = 0
             foreach ($g in $rawGroups) {
                 $memberIds = @()
                 try {
-                    $members = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/groups/{0}/members?`$select=id&`$top=999" -f $g.id) -MaxItems 10000
+                    $members = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/groups/{0}/members?`$select=id&`$top=999" -f $g.id) -MaxItems 10000 -Sync $Sync
                     $memberIds = @($members | ForEach-Object { [string]$_.id })
                 } catch {
                     $warnings.Add("Members of group '$($g.displayName)' unavailable: $(Get-CAErrorText $_)")
                 }
+                $groupIndex++
+                if ($GroupDelayMs -gt 0 -and $groupIndex -lt @($rawGroups).Count) { Start-Sleep -Milliseconds $GroupDelayMs }
                 $groupList.Add([PSCustomObject]@{
                         id             = [string]$g.id
                         displayName    = [string]$g.displayName
@@ -361,12 +598,12 @@ function Get-CALiveData {
 
         Write-CALog -Sync $Sync -Level 'STEP' -Category 'Collect' -Message 'Reading directory roles...'
         try {
-            $rawRoles = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/directoryRoles?$select=id,displayName,roleTemplateId'
+            $rawRoles = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/directoryRoles?$select=id,displayName,roleTemplateId' -Sync $Sync
             $roleList = New-Object System.Collections.Generic.List[object]
             foreach ($r in $rawRoles) {
                 $memberIds = @()
                 try {
-                    $members = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/directoryRoles/{0}/members?`$select=id&`$top=999" -f $r.id)
+                    $members = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/directoryRoles/{0}/members?`$select=id&`$top=999" -f $r.id) -Sync $Sync
                     $memberIds = @($members | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.user' -or $_.id } | ForEach-Object { [string]$_.id })
                 } catch {
                     $warnings.Add("Members of role '$($r.displayName)' unavailable: $(Get-CAErrorText $_)")
@@ -389,7 +626,7 @@ function Get-CALiveData {
         try {
             $roleDefNames = @{}
             try {
-                $roleDefs = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName'
+                $roleDefs = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName' -Sync $Sync
                 foreach ($rd in $roleDefs) { if ($rd.id) { $roleDefNames[[string]$rd.id] = [string]$rd.displayName } }
             } catch {
                 Write-CALog -Sync $Sync -Level 'WARN' -Category 'Collect' -Message ("Role definitions unavailable; eligible role names may show IDs: {0}" -f (Get-CAErrorText $_))
@@ -398,7 +635,7 @@ function Get-CALiveData {
                 $rtid = [string]$r.roleTemplateId
                 if ($rtid -and -not $roleDefNames.ContainsKey($rtid)) { $roleDefNames[$rtid] = [string]$r.displayName }
             }
-            $rawEligible = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilityScheduleInstances?$expand=principal($select=id,displayName,userPrincipalName,userType,accountEnabled)'
+            $rawEligible = Get-CAGraphCollection -Uri 'https://graph.microsoft.com/v1.0/roleManagement/directory/roleEligibilityScheduleInstances?$expand=principal($select=id,displayName,userPrincipalName,userType,accountEnabled)' -Sync $Sync
             $eligList = New-Object System.Collections.Generic.List[object]
             foreach ($e in $rawEligible) {
                 $principalId = [string]$e.principalId
@@ -425,7 +662,7 @@ function Get-CALiveData {
         try {
             $since = (Get-Date).AddDays(-1 * $SignInDays).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
             $filter = [System.Uri]::EscapeDataString("createdDateTime ge $since")
-            $rawSignIns = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/auditLogs/signIns?`$filter={0}&`$top=999" -f $filter) -MaxItems 5000
+            $rawSignIns = Get-CAGraphCollection -Uri ("https://graph.microsoft.com/v1.0/auditLogs/signIns?`$filter={0}&`$top=999" -f $filter) -MaxItems 5000 -Sync $Sync
             $data.SignIns = @(foreach ($s in $rawSignIns) {
                     $applied = @()
                     foreach ($ap in @($s.appliedConditionalAccessPolicies)) {
@@ -513,6 +750,10 @@ function Get-CASampleData {
         [PSCustomObject]@{ principalId = 'u04'; roleTemplateId = 'fe930be7-5e62-47db-91af-98c3a49a38b1'; roleDisplayName = 'User Administrator'; memberType = 'Direct'; startDateTime = $now.AddDays(-60); endDateTime = $null }
         [PSCustomObject]@{ principalId = 'u17'; roleTemplateId = '29232cdf-9323-42fd-ade2-1d097af3e4de'; roleDisplayName = 'Exchange Administrator'; memberType = 'Direct'; startDateTime = $now.AddDays(-120); endDateTime = $null }
     )
+    $namedLocations = @(
+        [PSCustomObject]@{ id = 'nl1'; displayName = 'Corporate Offices'; type = 'ipNamedLocation'; isTrusted = $true; ipRanges = @('198.51.100.0/24', '203.0.113.0/24'); countriesAndRegions = @(); includeUnknownCountriesAndRegions = $false }
+        [PSCustomObject]@{ id = 'nl2'; displayName = 'High Risk Countries'; type = 'countryNamedLocation'; isTrusted = $false; ipRanges = @(); countriesAndRegions = @('CN', 'RU'); includeUnknownCountriesAndRegions = $false }
+    )
     $p = {
         param($id, $name, $state, $includeUsers, $excludeUsers, $includeGroups, $excludeGroups, $includeRoles, $includeApps, $clientAppTypes, $includePlatforms, $includeLocations, $excludeLocations, $grants, $operator, $modifiedDaysAgo, $excludePlatforms = @(), $includeUserActions = @(), $signInRiskLevels = @(), $userRiskLevels = @(), $authenticationStrength = '')
         [PSCustomObject]@{
@@ -543,12 +784,15 @@ function Get-CASampleData {
         (& $p 'p10' 'Block unsupported device platforms' 'enabled' @('All') @() @() @() @() @('All') @('all') @('all') @('All') @() @('block') 'OR' 25 @('android', 'iOS', 'windows', 'macOS'))
         (& $p 'p11' 'Require MFA for risky sign-ins' 'enabled' @('All') @() @() @() @() @('All') @('all') @('all') @('All') @() @('mfa') 'OR' 40 @() @() @('high', 'medium'))
         (& $p 'p12' 'Require password change for high-risk users' 'reportOnly' @('All') @() @() @() @() @('All') @('all') @('all') @('All') @() @('passwordChange') 'OR' 50 @() @() @() @('high'))
+        (& $p 'p13' 'Require MFA for Exchange Online' 'enabled' @('All') @() @() @() @() @('00000002-0000-0ff1-ce00-000000000000') @('all') @('all') @('All') @() @('mfa') 'OR' 35)
     )
     $signIns = @(
         [PSCustomObject]@{ userPrincipalName = 'tom@contoso.com'; appDisplayName = 'Office 365 Exchange Online'; clientAppUsed = 'IMAP4'; createdDateTime = $now.AddDays(-1).ToString('o'); status = 'success'; conditionalAccessStatus = 'notApplied'; appliedConditionalAccessPolicies = @(); ipAddress = '203.0.113.10' }
         [PSCustomObject]@{ userPrincipalName = 'liam@contoso.com'; appDisplayName = 'Office 365 Exchange Online'; clientAppUsed = 'POP3'; createdDateTime = $now.AddDays(-2).ToString('o'); status = 'success'; conditionalAccessStatus = 'notApplied'; appliedConditionalAccessPolicies = @(); ipAddress = '198.51.100.24' }
         [PSCustomObject]@{ userPrincipalName = 'ava@contoso.com'; appDisplayName = 'Office 365 Exchange Online'; clientAppUsed = 'IMAP4'; createdDateTime = $now.AddDays(-2).ToString('o'); status = 'success'; conditionalAccessStatus = 'success'; appliedConditionalAccessPolicies = @([PSCustomObject]@{ displayName = 'Block legacy authentication'; result = 'reportOnlySuccess' }); ipAddress = '192.0.2.55' }
         [PSCustomObject]@{ userPrincipalName = 'jane@contoso.com'; appDisplayName = 'Microsoft Teams'; clientAppUsed = 'Browser'; createdDateTime = $now.AddDays(-1).ToString('o'); status = 'success'; conditionalAccessStatus = 'success'; appliedConditionalAccessPolicies = @([PSCustomObject]@{ displayName = 'Require MFA and compliant device for admins'; result = 'success' }); ipAddress = '192.0.2.20' }
+        [PSCustomObject]@{ userPrincipalName = 'noah@contoso.com'; appDisplayName = 'Microsoft Teams'; clientAppUsed = 'Browser'; createdDateTime = $now.AddHours(-8).ToString('o'); status = 'success'; conditionalAccessStatus = 'success'; appliedConditionalAccessPolicies = @([PSCustomObject]@{ displayName = 'Require MFA for All Users (legacy pilot)'; result = 'reportOnlySuccess' }); ipAddress = '192.0.2.31' }
+        [PSCustomObject]@{ userPrincipalName = 'sophie@contoso.com'; appDisplayName = 'SharePoint Online'; clientAppUsed = 'Browser'; createdDateTime = $now.AddHours(-5).ToString('o'); status = 'success'; conditionalAccessStatus = 'success'; appliedConditionalAccessPolicies = @([PSCustomObject]@{ displayName = 'Require MFA for All Users (legacy pilot)'; result = 'reportOnlySuccess' }, [PSCustomObject]@{ displayName = 'Block legacy authentication'; result = 'notApplied' }); ipAddress = '192.0.2.42' }
     )
     return @{
         IsSample = $true
@@ -558,6 +802,7 @@ function Get-CASampleData {
         Groups = $groups
         Roles = $roles
         EligibleRoleAssignments = $eligible
+        NamedLocations = $namedLocations
         Policies = $policies
         SignIns = $signIns
         Warnings = @()
@@ -676,6 +921,226 @@ function Get-CAPolicyDisplayState {
     }
 }
 
+function Test-CAPolicyCoversWorkload {
+    <# True when the policy requires MFA for full-scope sign-ins to the workload (all apps or one of the workload app IDs). #>
+    param($Policy, [string[]]$AppIds)
+    if ($null -eq $Policy) { return $false }
+    if (@($Policy.includeUserActions).Count -gt 0) { return $false }
+    if (@($Policy.signInRiskLevels).Count -gt 0) { return $false }
+    if (@($Policy.userRiskLevels).Count -gt 0) { return $false }
+    if (-not (Test-CAPolicyGrantsMfa -Policy $Policy)) { return $false }
+    $apps = @($Policy.includeApplications)
+    $targets = ($apps -contains 'All')
+    if (-not $targets) {
+        foreach ($a in @($AppIds)) { if ($apps -contains $a) { $targets = $true; break } }
+    }
+    if (-not $targets) { return $false }
+    if ($apps -contains 'All') {
+        $excluded = @($Policy.excludeApplications)
+        $allExcluded = $true
+        foreach ($a in @($AppIds)) { if ($excluded -notcontains $a) { $allExcluded = $false; break } }
+        if ($allExcluded) { return $false }
+    }
+    $plat = @($Policy.includePlatforms)
+    if ($plat.Count -gt 0 -and $plat -notcontains 'all') { return $false }
+    if (@($Policy.excludePlatforms).Count -gt 0) { return $false }
+    $loc = @($Policy.includeLocations)
+    if ($loc.Count -gt 0 -and $loc -notcontains 'All') { return $false }
+    if (@($Policy.excludeLocations).Count -gt 0) { return $false }
+    $types = @($Policy.clientAppTypes)
+    if ($types -contains 'all') { return $true }
+    return (($types -contains 'browser') -and ($types -contains 'mobileAppsAndDesktopClients'))
+}
+
+function Get-CANamedLocationTypeText {
+    param([string]$Type)
+    switch ($Type) {
+        'ipNamedLocation' { return 'IP' }
+        'countryNamedLocation' { return 'Country' }
+        default { return $Type }
+    }
+}
+
+function Get-CANamedLocationDetail {
+    <# Human-readable IP ranges / countries for one named location. #>
+    param($Location)
+    if ($null -eq $Location) { return '' }
+    $parts = @()
+    if (@($Location.ipRanges).Count -gt 0) { $parts += (@($Location.ipRanges | Sort-Object) -join ', ') }
+    if (@($Location.countriesAndRegions).Count -gt 0) { $parts += ('Countries: ' + (@($Location.countriesAndRegions | Sort-Object) -join ', ')) }
+    if ($Location.includeUnknownCountriesAndRegions) { $parts += 'Includes unknown countries/regions' }
+    if ($parts.Count -eq 0) { return '(no ranges or countries)' }
+    return ($parts -join '; ')
+}
+
+function Get-CALocationDisplayText {
+    <# Resolves policy include/exclude location IDs to readable named-location text. #>
+    param($Policy, $NamedLocations)
+    $byId = @{}
+    foreach ($nl in @($NamedLocations)) { if ($nl.id) { $byId[[string]$nl.id] = $nl } }
+    $describe = {
+        param([string]$Id)
+        if ($Id -eq 'All') { return 'All' }
+        if ($Id -eq 'AllTrusted') {
+            $trusted = @($NamedLocations | Where-Object { $_.isTrusted -eq $true })
+            if ($trusted.Count -gt 0) { return ('All trusted locations [' + (@($trusted | ForEach-Object { $_.displayName }) -join ', ') + ']') }
+            return 'All trusted locations'
+        }
+        if ($byId.ContainsKey($Id)) {
+            $nl = $byId[$Id]
+            $trust = if ($nl.isTrusted) { ', trusted' } else { '' }
+            return ("{0} [{1}{2}]" -f $nl.displayName, (Get-CANamedLocationDetail -Location $nl), $trust)
+        }
+        return ("{0} (unknown named location)" -f $Id)
+    }
+    $inc = @($Policy.includeLocations | Where-Object { $_ } | ForEach-Object { & $describe ([string]$_) })
+    $exc = @($Policy.excludeLocations | Where-Object { $_ } | ForEach-Object { & $describe ([string]$_) })
+    $incText = if ($inc.Count -gt 0) { $inc -join ', ' } else { 'All' }
+    $excText = if ($exc.Count -gt 0) { $exc -join ', ' } else { '(none)' }
+    return ("Include: {0}; Exclude: {1}" -f $incText, $excText)
+}
+
+function Get-CARemediationOwner {
+    param([string]$Section)
+    switch ($Section) {
+        'Admin Protection' { return 'Identity & Access Management' }
+        'MFA Coverage' { return 'Identity & Access Management' }
+        'MFA Registration' { return 'Identity & Access Management' }
+        'Legacy Authentication' { return 'Messaging / Identity' }
+        'Exclusions' { return 'Identity & Access Management' }
+        'Guest Access' { return 'Collaboration / Identity' }
+        'Sign-in Evidence' { return 'Security Operations' }
+        'Policy Hygiene' { return 'Identity & Access Management' }
+        'Microsoft Baseline' { return 'Identity & Access Management' }
+        'Workload Coverage' { return 'Identity & Access Management' }
+        'Named Locations' { return 'Network / Identity' }
+        default { return 'Identity & Access Management' }
+    }
+}
+
+function Get-CAReportFindingKey {
+    param($Finding)
+    return ("{0}|{1}" -f [string]$Finding.Section, [string]$Finding.Check)
+}
+
+function Compare-CAReport {
+    <# Compares the current report findings against a previous report (new / resolved / changed / unchanged). #>
+    param([Parameter(Mandatory)]$Current, [Parameter(Mandatory)]$Previous)
+    $prevMap = @{}
+    foreach ($f in @($Previous.Findings)) {
+        $key = Get-CAReportFindingKey -Finding $f
+        $prevMap[$key] = $f
+    }
+    $currMap = @{}
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($f in @($Current.Findings)) {
+        $key = Get-CAReportFindingKey -Finding $f
+        $currMap[$key] = $f
+        if ($prevMap.ContainsKey($key)) {
+            $pf = $prevMap[$key]
+            if ([string]$pf.Status -ne [string]$f.Status) {
+                $items.Add([PSCustomObject]@{ Change = 'Changed'; Status = [string]$f.Status; PreviousStatus = [string]$pf.Status; Section = [string]$f.Section; Check = [string]$f.Check; Detail = [string]$f.Detail; PreviousDetail = [string]$pf.Detail })
+            } else {
+                $items.Add([PSCustomObject]@{ Change = 'Unchanged'; Status = [string]$f.Status; PreviousStatus = [string]$pf.Status; Section = [string]$f.Section; Check = [string]$f.Check; Detail = [string]$f.Detail; PreviousDetail = [string]$pf.Detail })
+            }
+        } else {
+            $items.Add([PSCustomObject]@{ Change = 'New'; Status = [string]$f.Status; PreviousStatus = ''; Section = [string]$f.Section; Check = [string]$f.Check; Detail = [string]$f.Detail; PreviousDetail = '' })
+        }
+    }
+    foreach ($pf in @($Previous.Findings)) {
+        $key = Get-CAReportFindingKey -Finding $pf
+        if (-not $currMap.ContainsKey($key)) {
+            $items.Add([PSCustomObject]@{ Change = 'Resolved'; Status = ''; PreviousStatus = [string]$pf.Status; Section = [string]$pf.Section; Check = [string]$pf.Check; Detail = ''; PreviousDetail = [string]$pf.Detail })
+        }
+    }
+    $order = @{ 'New' = 0; 'Changed' = 1; 'Resolved' = 2; 'Unchanged' = 3 }
+    $sorted = @($items | Sort-Object @{ Expression = { $order[[string]$_.Change] } }, Section, Check)
+    $curSum = $Current.Summary
+    $prevSum = $Previous.Summary
+    $mfaDelta = $null
+    try { $mfaDelta = [math]::Round(([double]$curSum.MfaCoveredPercent - [double]$prevSum.MfaCoveredPercent), 1) } catch { }
+    return [PSCustomObject]@{
+        Compared              = $true
+        PreviousGeneratedAt   = [string]$Previous.Meta.GeneratedAt
+        PreviousTenantName    = [string]$Previous.Meta.TenantName
+        NewCount              = @($sorted | Where-Object { $_.Change -eq 'New' }).Count
+        ResolvedCount         = @($sorted | Where-Object { $_.Change -eq 'Resolved' }).Count
+        ChangedCount          = @($sorted | Where-Object { $_.Change -eq 'Changed' }).Count
+        UnchangedCount        = @($sorted | Where-Object { $_.Change -eq 'Unchanged' }).Count
+        MfaCoveredPercentDelta = $mfaDelta
+        PreviousFindingsCritical = $prevSum.FindingsCritical
+        PreviousFindingsWarning  = $prevSum.FindingsWarning
+        PreviousFindingsOk       = $prevSum.FindingsOk
+        Items                 = @($sorted)
+    }
+}
+
+function Get-CALatestPreviousReport {
+    <# Loads the newest CAGapReport.json in OutputDirectory that matches the tenant/sample mode. #>
+    param([string]$OutputDirectory, [string]$TenantId, [bool]$IsSample = $false)
+    if ([string]::IsNullOrWhiteSpace($OutputDirectory) -or -not (Test-Path -LiteralPath $OutputDirectory)) { return $null }
+    $folders = @(Get-ChildItem -LiteralPath $OutputDirectory -Directory -Filter 'CAGapReport_*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    foreach ($folder in $folders) {
+        $jsonPath = Join-Path $folder.FullName 'CAGapReport.json'
+        if (-not (Test-Path -LiteralPath $jsonPath)) { continue }
+        try {
+            $report = Get-Content -LiteralPath $jsonPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            if (-not $report -or -not $report.Meta -or -not $report.Summary) { continue }
+            if ([string]$report.Meta.TenantId -ne [string]$TenantId) { continue }
+            if ([bool]$report.Meta.IsSample -ne [bool]$IsSample) { continue }
+            return [PSCustomObject]@{ Report = $report; Folder = $folder.FullName; JsonPath = $jsonPath; LastWriteTime = $folder.LastWriteTime }
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
+function Add-CAReportDrift {
+    <# Compares a report against the latest matching previous report in OutputDirectory and stores it in Report.Drift. #>
+    param([Parameter(Mandatory)]$Report, [string]$OutputDirectory, [string]$TenantId, [bool]$IsSample = $false)
+    $prev = Get-CALatestPreviousReport -OutputDirectory $OutputDirectory -TenantId $TenantId -IsSample $IsSample
+    if ($prev) {
+        $Report.Drift = Compare-CAReport -Current $Report -Previous $prev.Report
+    }
+    return $Report
+}
+
+function ConvertTo-CATeamsPayload {
+    <# Builds a Microsoft Teams incoming webhook MessageCard summarising an unattended run. #>
+    param([Parameter(Mandatory)]$Report, [string]$ExportFolder = '')
+    $s = $Report.Summary
+    $theme = if ($s.FindingsCritical -gt 0) { 'B42318' } elseif ($s.FindingsWarning -gt 0) { 'B25E09' } else { '0F7B3E' }
+    $title = "Conditional Access & MFA Gap Report - {0}" -f $Report.Meta.TenantName
+    if ($Report.Meta.IsSample) { $title = $title + ' (SAMPLE DATA)' }
+    $lines = @(
+        ("MFA coverage: **{0}%** ({1}/{2} enabled members)" -f $s.MfaCoveredPercent, $s.MfaCoveredUsers, $s.EnabledMembers)
+        ("Admins covered: **{0}/{1}** ({2} PIM eligible, {3} phishing-resistant)" -f $s.AdminsCovered, $s.AdminsTotal, $s.AdminsPimEligible, $s.AdminsPhishingResistant)
+        ("Legacy authentication: **{0}** ({1} successful legacy sign-in(s))" -f $s.LegacyStatus, $s.LegacySignIns)
+        ("Microsoft baseline: **{0}/{1}** enforced ({2} partial, {3} report-only, {4} not configured)" -f $s.BaselineEnforced, $s.BaselineTotal, $s.BaselinePartial, $s.BaselineReportOnly, $s.BaselineNotConfigured)
+        ("Findings: **{0} critical**, **{1} warning**, **{2} OK**" -f $s.FindingsCritical, $s.FindingsWarning, $s.FindingsOk)
+    )
+    $critical = @($Report.Findings | Where-Object { $_.Status -eq 'Critical' })
+    foreach ($f in @($critical | Select-Object -First 5)) { $lines += ("- CRITICAL: {0} - {1}" -f $f.Check, $f.Detail) }
+    if ($ExportFolder) { $lines += ("Report exported to: {0}" -f $ExportFolder) }
+    return [ordered]@{
+        '@type'      = 'MessageCard'
+        '@context'   = 'http://schema.org/extensions'
+        summary      = $title
+        themeColor   = $theme
+        title        = $title
+        text         = ($lines -join "`n`n")
+    }
+}
+
+function Send-CATeamsSummary {
+    <# Posts a summary MessageCard to a Teams incoming webhook (outbound only). #>
+    param([Parameter(Mandatory)][string]$WebhookUrl, [Parameter(Mandatory)]$Report, [string]$ExportFolder = '')
+    $payload = ConvertTo-CATeamsPayload -Report $Report -ExportFolder $ExportFolder
+    $body = $payload | ConvertTo-Json -Depth 5
+    $null = Invoke-RestMethod -Uri $WebhookUrl -Method Post -ContentType 'application/json' -Body $body -ErrorAction Stop
+}
+
 function Invoke-CAGapAnalysis {
     [CmdletBinding()]
     param(
@@ -700,6 +1165,9 @@ function Invoke-CAGapAnalysis {
     $policies = @($Data.Policies)
     $signIns = @($Data.SignIns)
     $warnings = @($Data.Warnings)
+    $namedLocations = @()
+    if ($Data.NamedLocations) { $namedLocations = @($Data.NamedLocations) }
+    $workloadDefs = @(Get-CAWorkloadDefinition)
 
     # ---- Lookup maps ------------------------------------------------------------------------------
     $userById = @{}
@@ -1087,12 +1555,17 @@ function Invoke-CAGapAnalysis {
     $legacyClientApps = @('IMAP4', 'POP3', 'SMTP', 'Authenticated SMTP', 'Other clients', 'Exchange ActiveSync')
     $legacySignIns = @()
     $reportOnlyHits = @{}
+    $reportOnlyStats = @{}
+    foreach ($rp in $reportOnlyPolicies) {
+        $reportOnlyStats[[string]$rp.displayName] = @{ SignIns = 0; Users = @{}; Apps = @{} }
+    }
     foreach ($s in $signIns) {
         if ($s.createdDateTime) {
             try { if ([datetime]$s.createdDateTime -lt $signInCutoff) { continue } } catch { }
         }
         if ($s.status -ne 'success') { continue }
         if ($legacyClientApps -contains [string]$s.clientAppUsed) { $legacySignIns += $s }
+        $seenReportOnlyPolicies = New-Object System.Collections.Generic.HashSet[string]
         foreach ($ap in @($s.appliedConditionalAccessPolicies)) {
             if ($null -eq $ap) { continue }
             if ([string]$ap.result -like 'reportOnly*') {
@@ -1100,9 +1573,33 @@ function Invoke-CAGapAnalysis {
                 if (-not $reportOnlyHits.ContainsKey($name)) { $reportOnlyHits[$name] = New-Object System.Collections.Generic.List[string] }
                 $uKey = [string]$s.userPrincipalName
                 if (-not $reportOnlyHits[$name].Contains($uKey)) { $reportOnlyHits[$name].Add($uKey) }
+                if ($seenReportOnlyPolicies.Add($name)) {
+                    if (-not $reportOnlyStats.ContainsKey($name)) { $reportOnlyStats[$name] = @{ SignIns = 0; Users = @{}; Apps = @{} } }
+                    $st = $reportOnlyStats[$name]
+                    $st.SignIns = [int]$st.SignIns + 1
+                    if ($uKey) {
+                        if ($st.Users.ContainsKey($uKey)) { $st.Users[$uKey] = [int]$st.Users[$uKey] + 1 } else { $st.Users[$uKey] = 1 }
+                    }
+                    $appKey = if ($s.appDisplayName) { [string]$s.appDisplayName } else { '(unknown app)' }
+                    if ($st.Apps.ContainsKey($appKey)) { $st.Apps[$appKey] = [int]$st.Apps[$appKey] + 1 } else { $st.Apps[$appKey] = 1 }
+                }
             }
         }
     }
+    $reportOnlyImpact = @(foreach ($rp in $reportOnlyPolicies) {
+            $pname = [string]$rp.displayName
+            $st = if ($reportOnlyStats.ContainsKey($pname)) { $reportOnlyStats[$pname] } else { @{ SignIns = 0; Users = @{}; Apps = @{} } }
+            $userBreakdown = @($st.Users.GetEnumerator() | Sort-Object @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Key } } | ForEach-Object { "{0} ({1})" -f $_.Key, $_.Value }) -join ', '
+            $appBreakdown = @($st.Apps.GetEnumerator() | Sort-Object @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Key } } | ForEach-Object { "{0} ({1})" -f $_.Key, $_.Value }) -join ', '
+            [PSCustomObject]@{
+                Policy        = $pname
+                MatchedSignIns = [int]$st.SignIns
+                Users         = $st.Users.Count
+                UserBreakdown = if ($userBreakdown) { $userBreakdown } else { '(none)' }
+                Apps          = $st.Apps.Count
+                AppBreakdown  = if ($appBreakdown) { $appBreakdown } else { '(none)' }
+            }
+        })
     if (@($signIns).Count -eq 0) {
         & $addFinding 'OK' 'Sign-in Evidence' 'Sign-in log evidence' ("No sign-in records were available for the last {0} day(s) (tenant may lack Entra ID P1/P2 or AuditLog.Read.All)." -f $SignInDays) 'Review legacy authentication and report-only policy impact in the Entra sign-in logs.'
     } else {
@@ -1116,7 +1613,12 @@ function Invoke-CAGapAnalysis {
             & $addFinding 'OK' 'Sign-in Evidence' 'Report-only policy matches' ("No successful sign-in matched only a report-only policy in the last {0} day(s)." -f $SignInDays) 'No action required.'
         } else {
             $parts = @()
-            foreach ($k in $reportOnlyHits.Keys) { $parts += ("'{0}' matched {1} user(s)" -f $k, $reportOnlyHits[$k].Count) }
+            foreach ($k in $reportOnlyHits.Keys) {
+                $impact = @($reportOnlyImpact | Where-Object { $_.Policy -eq $k } | Select-Object -First 1)
+                $impactText = ''
+                if ($impact.Count -gt 0) { $impactText = (" ({0} successful sign-in(s); users: {1}; apps: {2})" -f $impact[0].MatchedSignIns, $impact[0].UserBreakdown, $impact[0].AppBreakdown) }
+                $parts += ("'{0}' matched {1} user(s){2}" -f $k, $reportOnlyHits[$k].Count, $impactText)
+            }
             & $addFinding 'Warning' 'Sign-in Evidence' 'Successful sign-ins matched report-only policies' ("In the last {0} day(s): {1}." -f $SignInDays, ($parts -join '; ')) 'Review the impact and enable these policies, or confirm they are intentionally report-only.'
         }
     }
@@ -1132,6 +1634,12 @@ function Invoke-CAGapAnalysis {
                 try { if (($now - [datetime]$pol.modifiedDateTime).TotalDays -ge $StalePolicyDays) { $notes.Add('Stale') } } catch { }
             }
             foreach ($gid in @($pol.includeGroups) + @($pol.excludeGroups)) { if (-not $groupById.ContainsKey([string]$gid)) { $notes.Add('Missing group ref'); break } }
+            $excludedLocationIds = @($pol.excludeLocations | Where-Object { $_ } | ForEach-Object { [string]$_ })
+            if ($excludedLocationIds -contains 'AllTrusted') { $notes.Add('Excludes trusted locations (AllTrusted)') }
+            foreach ($exL in $excludedLocationIds) {
+                $exLoc = @($namedLocations | Where-Object { [string]$_.id -eq $exL -and $_.isTrusted -eq $true } | Select-Object -First 1)
+                if ($exLoc.Count -gt 0) { $notes.Add(("Excludes trusted named location '{0}'" -f $exLoc[0].displayName)) }
+            }
             $incU = @($pol.includeUsers); $incG = @($pol.includeGroups); $incR = @($pol.includeRoles)
             $userText = if ($incU -contains 'All') { 'All users' } elseif ($incU.Count -gt 0) { "{0} user(s)" -f $incU.Count } else { '' }
             if ($incG.Count -gt 0) { $gNames = @($incG | ForEach-Object { if ($groupById.ContainsKey([string]$_)) { $groupById[[string]$_].displayName } else { "$_ (missing)" } }); $userText = (@($userText) + @($gNames) | Where-Object { $_ }) -join ' + ' }
@@ -1149,6 +1657,7 @@ function Invoke-CAGapAnalysis {
                 IncludedUsers   = $userText
                 ExcludedUsers   = if ($excludeParts.Count -gt 0) { $excludeParts -join ', ' } else { '(none)' }
                 IncludedApps    = if (@($pol.includeUserActions).Count -gt 0) { 'User action: ' + (@($pol.includeUserActions | ForEach-Object { if ($_ -eq 'urn:user:registersecurityinfo') { 'Register security information' } elseif ($_ -eq 'urn:user:registerdevice') { 'Register device' } else { [string]$_ } }) -join ', ') } elseif (@($pol.includeApplications) -contains 'All') { 'All cloud apps' } else { "{0} app(s)" -f @($pol.includeApplications).Count }
+                Locations       = Get-CALocationDisplayText -Policy $pol -NamedLocations $namedLocations
                 ClientAppTypes  = if (@($pol.clientAppTypes) -contains 'all') { 'all' } else { (@($pol.clientAppTypes) -join ', ') }
                 GrantControls   = if (@($pol.grantControls).Count -gt 0) { (@($pol.grantControls) -join (" {0} " -f $pol.grantOperator)).Trim() } else { '(none)' }
                 Modified        = $modifiedText
@@ -1367,6 +1876,98 @@ function Invoke-CAGapAnalysis {
         }
     }
 
+    # ---- Named locations awareness ----------------------------------------------------------------
+    $namedLocationRows = @(foreach ($nl in $namedLocations) {
+            $nlId = [string]$nl.id
+            $refs = @($policies | Where-Object { (@($_.includeLocations) + @($_.excludeLocations)) -contains $nlId } | ForEach-Object { [string]$_.displayName } | Sort-Object -Unique)
+            [PSCustomObject]@{
+                DisplayName  = [string]$nl.displayName
+                Type         = Get-CANamedLocationTypeText -Type ([string]$nl.type)
+                Trusted      = if ($nl.isTrusted) { 'Yes' } else { 'No' }
+                Details      = Get-CANamedLocationDetail -Location $nl
+                ReferencedBy = if ($refs.Count -gt 0) { $refs -join ', ' } else { '(none)' }
+            }
+        })
+    $trustedLocations = @($namedLocations | Where-Object { $_.isTrusted -eq $true })
+    $trustedExclusionPolicies = New-Object System.Collections.Generic.List[string]
+    foreach ($pol in $policies) {
+        if ($pol.state -eq 'disabled') { continue }
+        $exIds = @($pol.excludeLocations | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $hits = @()
+        if ($exIds -contains 'AllTrusted') { $hits += 'AllTrusted' }
+        foreach ($exId in $exIds) {
+            if (@($trustedLocations | Where-Object { [string]$_.id -eq $exId }).Count -gt 0) { $hits += $exId }
+        }
+        if ($hits.Count -gt 0 -and -not $trustedExclusionPolicies.Contains([string]$pol.displayName)) { $trustedExclusionPolicies.Add([string]$pol.displayName) }
+    }
+    if ($namedLocations.Count -eq 0) {
+        if ($trustedExclusionPolicies.Count -gt 0) {
+            & $addFinding 'OK' 'Named Locations' 'Named locations and trusted exclusions' ("No named locations are defined. Policies excluding trusted locations: {0} (AllTrusted resolves to no configured trusted named locations)." -f ($trustedExclusionPolicies -join ', ')) 'Review whether trusted-location exclusions are intentional; add named locations so exclusions are visible and auditable.'
+        } else {
+            & $addFinding 'OK' 'Named Locations' 'Named locations' 'No named locations are configured. Policies use All locations without trusted-location exclusions.' 'Add named locations for corporate egress IPs or blocked countries so location-based exclusions are explicit.'
+        }
+    } else {
+        $locDetailParts = @(foreach ($nl in $namedLocations) {
+                $trustText = if ($nl.isTrusted) { ', trusted' } else { '' }
+                "{0} [{1}{2}] {3}" -f $nl.displayName, (Get-CANamedLocationTypeText -Type ([string]$nl.type)), $trustText, (Get-CANamedLocationDetail -Location $nl)
+            })
+        $locDetail = ("{0} named location(s): {1}." -f $namedLocations.Count, ($locDetailParts -join '; '))
+        if ($trustedExclusionPolicies.Count -gt 0) {
+            $locDetail += (" Policies excluding trusted locations (AllTrusted or trusted named locations): {0}." -f ($trustedExclusionPolicies -join ', '))
+        }
+        & $addFinding 'OK' 'Named Locations' 'Named locations and trusted exclusions' $locDetail 'Review named locations and policies that exclude AllTrusted or trusted named locations so partial coverage results are explainable and intentional.'
+    }
+
+    # ---- Workload coverage matrix -----------------------------------------------------------------
+    $workloadRows = New-Object System.Collections.Generic.List[object]
+    foreach ($wd in $workloadDefs) {
+        $wAppIds = @($wd.AppIds)
+        $wEnabledPolicies = @($enabledPolicies | Where-Object { Test-CAPolicyCoversWorkload -Policy $_ -AppIds $wAppIds })
+        $wReportOnlyPolicies = @($reportOnlyPolicies | Where-Object { Test-CAPolicyCoversWorkload -Policy $_ -AppIds $wAppIds })
+        $wCovered = 0
+        foreach ($member in $enabledMembers) {
+            $mid = [string]$member.id
+            $mug = @(); if ($userGroupIds.ContainsKey($mid)) { $mug = @($userGroupIds[$mid]) }
+            $mur = @(); if ($userRoleTemplates.ContainsKey($mid)) { $mur = @($userRoleTemplates[$mid]) }
+            foreach ($wpol in $wEnabledPolicies) {
+                if ((Get-CAPolicyUserMatch -Policy $wpol -UserId $mid -UserGroupIds $mug -UserRoleTemplateIds $mur).Applies) { $wCovered++; break }
+            }
+        }
+        $wTotal = $enabledMembers.Count
+        $wPct = if ($wTotal -gt 0) { [math]::Round(($wCovered / $wTotal) * 100, 1) } else { 0.0 }
+        $wStatus = 'Not configured'
+        if ($wTotal -gt 0) {
+            if ($wCovered -eq $wTotal) { $wStatus = 'Enforced' }
+            elseif ($wCovered -gt 0) { $wStatus = 'Partial' }
+            elseif ($wReportOnlyPolicies.Count -gt 0) { $wStatus = 'Report-only' }
+        } elseif ($wEnabledPolicies.Count -gt 0) {
+            $wStatus = 'Enforced'
+        } elseif ($wReportOnlyPolicies.Count -gt 0) {
+            $wStatus = 'Report-only'
+        }
+        $wPolicyText = if ($wEnabledPolicies.Count -gt 0) { @($wEnabledPolicies | ForEach-Object { [string]$_.displayName }) -join ', ' } else { '(none)' }
+        $wReportOnlyText = if ($wReportOnlyPolicies.Count -gt 0) { @($wReportOnlyPolicies | ForEach-Object { [string]$_.displayName }) -join ', ' } else { '(none)' }
+        $workloadRows.Add([PSCustomObject]@{
+                Workload              = [string]$wd.Name
+                AppIds                = ($wAppIds -join ', ')
+                EnforcedPolicies      = $wPolicyText
+                ReportOnlyPolicies    = $wReportOnlyText
+                CoveredMembers        = $wCovered
+                TotalMembers          = $wTotal
+                CoveragePercent       = $wPct
+                Status                = $wStatus
+            })
+    }
+    $workloadsNotEnforced = @($workloadRows.ToArray() | Where-Object { $_.Status -ne 'Enforced' })
+    if ($workloadRows.Count -eq 0) {
+        & $addFinding 'OK' 'Workload Coverage' 'Per-workload MFA coverage' 'No workload definitions are available.' 'No action required.'
+    } elseif ($workloadsNotEnforced.Count -eq 0) {
+        & $addFinding 'OK' 'Workload Coverage' 'Per-workload MFA coverage' ("All {0} tracked workloads have full enforced MFA coverage for enabled members." -f $workloadRows.Count) 'Maintain coverage for new workloads and monitor policy changes.'
+    } else {
+        $wParts = @($workloadsNotEnforced | ForEach-Object { "{0} ({1}/{2} covered, {3}%)" -f $_.Workload, $_.CoveredMembers, $_.TotalMembers, $_.CoveragePercent })
+        & $addFinding 'Warning' 'Workload Coverage' 'Workloads without full enforced MFA coverage' ("{0} of {1} tracked workload(s) are not fully covered by an enforced MFA policy: {2}." -f $workloadsNotEnforced.Count, $workloadRows.Count, ($wParts -join '; ')) 'Add or extend enforced MFA policies to cover each workload (or an all-cloud-apps policy) for all enabled members.'
+    }
+
     # ---- Security Defaults note -------------------------------------------------------------------
     $sdEnabled = ($Data.SecurityDefaultsEnabled -eq $true)
     if ($sdEnabled) {
@@ -1436,6 +2037,15 @@ function Invoke-CAGapAnalysis {
         BaselinePartial      = @($baseline | Where-Object { $_.Status -eq 'Partial' }).Count
         BaselineReportOnly   = @($baseline | Where-Object { $_.Status -eq 'Report-only' }).Count
         BaselineNotConfigured = @($baseline | Where-Object { $_.Status -eq 'Not configured' }).Count
+        NamedLocationsTotal  = $namedLocations.Count
+        NamedLocationsTrusted = $trustedLocations.Count
+        WorkloadsTotal       = $workloadRows.Count
+        WorkloadsEnforced    = @($workloadRows.ToArray() | Where-Object { $_.Status -eq 'Enforced' }).Count
+        WorkloadsPartial     = @($workloadRows.ToArray() | Where-Object { $_.Status -eq 'Partial' }).Count
+        WorkloadsReportOnly  = @($workloadRows.ToArray() | Where-Object { $_.Status -eq 'Report-only' }).Count
+        WorkloadsNotConfigured = @($workloadRows.ToArray() | Where-Object { $_.Status -eq 'Not configured' }).Count
+        ReportOnlyPoliciesMatched = @($reportOnlyImpact | Where-Object { $_.MatchedSignIns -gt 0 }).Count
+        ReportOnlyMatchedSignIns  = [int](@($reportOnlyImpact | ForEach-Object { [int]$_.MatchedSignIns } | Measure-Object -Sum).Sum)
         FindingsCritical     = $crit
         FindingsWarning      = $warn
         FindingsOk           = $ok
@@ -1457,8 +2067,12 @@ function Invoke-CAGapAnalysis {
         Summary           = $summary
         Findings          = $findings.ToArray()
         Baseline          = $baseline.ToArray()
+        Workloads         = @($workloadRows.ToArray())
+        ReportOnlyImpact  = @($reportOnlyImpact)
+        NamedLocations    = @($namedLocationRows)
         Admins            = @($adminRows)
         Policies          = @($policyRows)
+        Drift             = $null
         UncoveredUsers    = @($uncoveredUsers | Sort-Object @{ Expression = { if ($_.IsAdmin -eq 'Yes') { 0 } else { 1 } } }, DisplayName)
         UnregisteredUsers = @($unregisteredUsers | Sort-Object DisplayName | ForEach-Object {
                 [PSCustomObject]@{
@@ -1549,12 +2163,24 @@ function ConvertTo-CAHtmlReport {
     }
 
     $baselineHtml = ConvertTo-CAHtmlTable -Columns @('Category', 'Template', 'Status', 'Detail', 'Recommendation') -Rows $Report.Baseline -EmptyText 'No baseline evaluation available.'
+    $workloadsHtml = ConvertTo-CAHtmlTable -Columns @('Workload', 'AppIds', 'EnforcedPolicies', 'ReportOnlyPolicies', 'CoveredMembers', 'TotalMembers', 'CoveragePercent', 'Status') -Rows $Report.Workloads -EmptyText 'No workload coverage data available.'
+    $reportOnlyHtml = ConvertTo-CAHtmlTable -Columns @('Policy', 'MatchedSignIns', 'Users', 'UserBreakdown', 'Apps', 'AppBreakdown') -Rows $Report.ReportOnlyImpact -EmptyText 'No report-only policies.'
     $findingsHtml = ConvertTo-CAHtmlTable -Columns @('Status', 'Section', 'Check', 'Detail', 'Remediation') -Rows $Report.Findings -EmptyText 'No findings.'
     $adminsHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'Assignment', 'Roles', 'Coverage', 'MfaRegistered', 'PhishingResistant') -Rows $Report.Admins -EmptyText 'No enabled privileged accounts found.'
+    $namedLocationsHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'Type', 'Trusted', 'Details', 'ReferencedBy') -Rows $Report.NamedLocations -EmptyText 'No named locations configured.'
     $uncoveredHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'Type', 'IsAdmin', 'Roles', 'Coverage', 'Reason') -Rows $Report.UncoveredUsers -EmptyText 'Every enabled account is covered by an enforced MFA policy.'
     $unregisteredHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'UserPrincipalName', 'IsAdmin') -Rows $Report.UnregisteredUsers -EmptyText 'No unregistered accounts (or registration data unavailable).'
-    $policiesHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') -Rows $Report.Policies -EmptyText 'No Conditional Access policies found.'
+    $policiesHtml = ConvertTo-CAHtmlTable -Columns @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'Locations', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') -Rows $Report.Policies -EmptyText 'No Conditional Access policies found.'
     $signInsHtml = ConvertTo-CAHtmlTable -Columns @('UserPrincipalName', 'App', 'ClientApp', 'Time', 'IPAddress') -Rows $Report.LegacySignIns -EmptyText 'No successful legacy authentication sign-ins in the window.'
+
+    $driftHtml = ''
+    if ($Report.Drift -and $Report.Drift.Compared) {
+        $d = $Report.Drift
+        $deltaText = if ($null -ne $d.MfaCoveredPercentDelta) { (" MFA coverage delta: {0}%." -f $d.MfaCoveredPercentDelta) } else { '' }
+        $driftSummary = ("Previous report: {0} ({1}). New: {2}; resolved: {3}; changed: {4}; unchanged: {5}.{6}" -f (ConvertTo-CAHtmlText $d.PreviousGeneratedAt), (ConvertTo-CAHtmlText $d.PreviousTenantName), $d.NewCount, $d.ResolvedCount, $d.ChangedCount, $d.UnchangedCount, $deltaText)
+        $driftTable = ConvertTo-CAHtmlTable -Columns @('Change', 'Status', 'PreviousStatus', 'Section', 'Check', 'Detail') -Rows $d.Items -EmptyText 'No findings to compare.'
+        $driftHtml = ('<section><h2>Drift vs Previous Report</h2><p class="muted">{0}</p>{1}</section>' -f $driftSummary, $driftTable)
+    }
 
     $warningHtml = ''
     if (@($meta.Warnings).Count -gt 0) {
@@ -1602,14 +2228,18 @@ function ConvertTo-CAHtmlReport {
 <main>
   <div class="cards">$($cardsHtml.ToString())</div>
   <section><h2>Microsoft Baseline &mdash; Recommended Conditional Access Templates</h2><p class="muted">Status of Microsoft's recommended Conditional Access policy templates (Secure foundation, Zero Trust, Protect administrator). Statuses: Enforced / Partial / Report-only / Not configured.</p>$baselineHtml</section>
+  <section><h2>Workload Coverage Matrix</h2><p class="muted">Per-workload full-scope enforced MFA coverage for enabled members (All cloud apps policies or policies targeting the workload app ID).</p>$workloadsHtml</section>
+  <section><h2>Report-only Impact Estimate</h2><p class="muted">Successful sign-ins in the window that matched each report-only policy, broken down by user and app.</p>$reportOnlyHtml</section>
   <section><h2>Findings &amp; Remediation</h2>$findingsHtml</section>
+  $driftHtml
   <section><h2>Privileged Accounts (active + PIM eligible)</h2><p class="muted">Active role holders come from /directoryRoles; PIM eligible assignments come from /roleManagement/directory/roleEligibilityScheduleInstances. Phishing-resistant = FIDO2, Windows Hello for Business, certificate-based authentication or passkey.</p>$adminsHtml</section>
+  <section><h2>Named Locations and Trusted Exclusions</h2><p class="muted">Named locations from /identity/conditionalAccess/namedLocations; trusted-location exclusions (AllTrusted or trusted named locations) are highlighted in the policy table and findings.</p>$namedLocationsHtml</section>
   <section><h2>Uncovered Accounts (not fully covered by an enforced MFA policy)</h2>$uncoveredHtml</section>
   <section><h2>MFA Not Registered</h2>$unregisteredHtml</section>
   <section><h2>Conditional Access Policies</h2>$policiesHtml</section>
   <section><h2>Successful Legacy Authentication Sign-ins (last $([int]$t.SignInDays) day(s))</h2>$signInsHtml</section>
   $warningHtml
-  <footer>Thresholds: MFA good &ge; $($t.MfaGoodPercent)% &middot; MFA warn &ge; $($t.MfaWarnPercent)% &middot; stale policy &ge; $($t.StalePolicyDays) days &middot; sign-in window $($t.SignInDays) day(s).</footer>
+  <footer>Thresholds: MFA good &ge; $($t.MfaGoodPercent)% &middot; MFA warn &ge; $($t.MfaWarnPercent)% &middot; stale policy &ge; $($t.StalePolicyDays) days &middot; sign-in window $($t.SignInDays) day(s). A grouped remediation plan is exported as CAGapRemediationPlan.md.</footer>
 </main>
 </body>
 </html>
@@ -1658,11 +2288,23 @@ function ConvertTo-CAMarkdownReport {
     }
 
     & $appendTable 'Microsoft Baseline (Recommended Conditional Access Templates)' $Report.Baseline @('Category', 'Template', 'Status', 'Detail', 'Recommendation') 'No baseline evaluation available.'
+    & $appendTable 'Workload Coverage Matrix' $Report.Workloads @('Workload', 'AppIds', 'EnforcedPolicies', 'ReportOnlyPolicies', 'CoveredMembers', 'TotalMembers', 'CoveragePercent', 'Status') 'No workload coverage data available.'
+    & $appendTable 'Report-only Impact Estimate' $Report.ReportOnlyImpact @('Policy', 'MatchedSignIns', 'Users', 'UserBreakdown', 'Apps', 'AppBreakdown') 'No report-only policies.'
     & $appendTable 'Findings & Remediation' $Report.Findings @('Status', 'Section', 'Check', 'Detail', 'Remediation') 'No findings.'
+    if ($Report.Drift -and $Report.Drift.Compared) {
+        $d = $Report.Drift
+        $deltaText = if ($null -ne $d.MfaCoveredPercentDelta) { (" MFA coverage delta: {0}%." -f $d.MfaCoveredPercentDelta) } else { '' }
+        $null = $sb.AppendLine('## Drift vs Previous Report')
+        $null = $sb.AppendLine()
+        $null = $sb.AppendLine(("Previous report: {0} ({1}). New: {2}; resolved: {3}; changed: {4}; unchanged: {5}.{6}" -f $d.PreviousGeneratedAt, $d.PreviousTenantName, $d.NewCount, $d.ResolvedCount, $d.ChangedCount, $d.UnchangedCount, $deltaText))
+        $null = $sb.AppendLine()
+        & $appendTable 'Drift Items' $d.Items @('Change', 'Status', 'PreviousStatus', 'Section', 'Check', 'Detail') 'No findings to compare.'
+    }
     & $appendTable 'Privileged Accounts (active + PIM eligible)' $Report.Admins @('DisplayName', 'UserPrincipalName', 'Assignment', 'Roles', 'Coverage', 'MfaRegistered', 'PhishingResistant') 'No enabled privileged accounts found.'
+    & $appendTable 'Named Locations and Trusted Exclusions' $Report.NamedLocations @('DisplayName', 'Type', 'Trusted', 'Details', 'ReferencedBy') 'No named locations configured.'
     & $appendTable 'Uncovered Accounts' $Report.UncoveredUsers @('DisplayName', 'UserPrincipalName', 'Type', 'IsAdmin', 'Roles', 'Coverage', 'Reason') 'Every enabled account is covered by an enforced MFA policy.'
     & $appendTable 'MFA Not Registered' $Report.UnregisteredUsers @('DisplayName', 'UserPrincipalName', 'IsAdmin') 'No unregistered accounts (or registration data unavailable).'
-    & $appendTable 'Conditional Access Policies' $Report.Policies @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') 'No Conditional Access policies found.'
+    & $appendTable 'Conditional Access Policies' $Report.Policies @('DisplayName', 'State', 'IncludedUsers', 'ExcludedUsers', 'IncludedApps', 'Locations', 'ClientAppTypes', 'GrantControls', 'Modified', 'Notes') 'No Conditional Access policies found.'
     & $appendTable ("Successful Legacy Authentication Sign-ins (last {0} day(s))" -f $t.SignInDays) $Report.LegacySignIns @('UserPrincipalName', 'App', 'ClientApp', 'Time', 'IPAddress') 'No successful legacy authentication sign-ins in the window.'
 
     if (@($meta.Warnings).Count -gt 0) {
@@ -1674,8 +2316,66 @@ function ConvertTo-CAMarkdownReport {
     return $sb.ToString()
 }
 
+function ConvertTo-CARemediationPlanMarkdown {
+    <# Builds a remediation plan grouped by baseline template / finding section, with owner and priority. #>
+    param([Parameter(Mandatory)]$Report)
+    $meta = $Report.Meta
+    $s = $Report.Summary
+    $sb = [System.Text.StringBuilder]::new()
+    $titleSuffix = ''
+    if ($meta.IsSample) { $titleSuffix = ' (SAMPLE DATA)' }
+    $null = $sb.AppendLine("# Conditional Access & MFA Remediation Plan$titleSuffix")
+    $null = $sb.AppendLine()
+    $null = $sb.AppendLine(("- **Tenant:** {0} ({1})" -f $meta.TenantName, $meta.TenantId))
+    $null = $sb.AppendLine(("- **Generated:** {0} (v{1})" -f $meta.GeneratedAt, $meta.ToolVersion))
+    $null = $sb.AppendLine(("- **Open items:** {0} critical, {1} warning ({2} OK checks excluded)" -f $s.FindingsCritical, $s.FindingsWarning, $s.FindingsOk))
+    $null = $sb.AppendLine()
+
+    $baselineGaps = @($Report.Baseline | Where-Object { $_.Status -ne 'Enforced' })
+    if ($baselineGaps.Count -gt 0) {
+        $null = $sb.AppendLine('## Baseline Template Gaps')
+        $null = $sb.AppendLine()
+        foreach ($group in @($baselineGaps | Group-Object -Property Status | Sort-Object @{ Expression = { switch ($_.Name) { 'Not configured' { 0 } 'Partial' { 1 } 'Report-only' { 2 } default { 3 } } } })) {
+            $null = $sb.AppendLine(("### {0} ({1})" -f $group.Name, $group.Count))
+            $null = $sb.AppendLine()
+            foreach ($b in @($group.Group)) {
+                $owner = Get-CARemediationOwner -Section 'Microsoft Baseline'
+                $priority = switch ([string]$b.Status) { 'Not configured' { 'P1' } 'Partial' { 'P2' } default { 'P3' } }
+                $null = $sb.AppendLine(("- [ ] **{0}** {1} ({2}) - Owner: {3}" -f $priority, $b.Template, $b.Category, $owner))
+                if ($b.Detail) { $null = $sb.AppendLine(("  - Detail: {0}" -f $b.Detail)) }
+                if ($b.Recommendation) { $null = $sb.AppendLine(("  - Action: {0}" -f $b.Recommendation)) }
+            }
+            $null = $sb.AppendLine()
+        }
+    }
+
+    $openFindings = @($Report.Findings | Where-Object { $_.Status -ne 'OK' })
+    $priorityOrder = @{ 'Critical' = 0; 'Warning' = 1 }
+    if ($openFindings.Count -gt 0) {
+        $null = $sb.AppendLine('## Findings Grouped by Section')
+        $null = $sb.AppendLine()
+        $sections = @($openFindings | Group-Object -Property Section | Sort-Object @{ Expression = { $min = ($_.Group | ForEach-Object { $priorityOrder[[string]$_.Status] } | Measure-Object -Minimum).Minimum; $min } }, Name)
+        foreach ($sec in $sections) {
+            $owner = Get-CARemediationOwner -Section ([string]$sec.Name)
+            $null = $sb.AppendLine(("### {0} - Owner: {1}" -f $sec.Name, $owner))
+            $null = $sb.AppendLine()
+            foreach ($f in @($sec.Group | Sort-Object @{ Expression = { $priorityOrder[[string]$_.Status] } }, Check)) {
+                $priority = if ($f.Status -eq 'Critical') { 'P1' } else { 'P2' }
+                $null = $sb.AppendLine(("- [ ] **{0} [{1}]** {2}" -f $priority, $f.Status, $f.Check))
+                if ($f.Detail) { $null = $sb.AppendLine(("  - Detail: {0}" -f $f.Detail)) }
+                if ($f.Remediation) { $null = $sb.AppendLine(("  - Action: {0}" -f $f.Remediation)) }
+            }
+            $null = $sb.AppendLine()
+        }
+    } elseif ($baselineGaps.Count -eq 0) {
+        $null = $sb.AppendLine('No open remediation items: all checks passed and all baseline templates are enforced.')
+        $null = $sb.AppendLine()
+    }
+    return $sb.ToString()
+}
+
 function Export-CAReport {
-    <# Writes HTML, Markdown, CSV (findings) and JSON exports into a timestamped folder. #>
+    <# Writes HTML, Markdown, CSV (findings), JSON and remediation-plan exports into a timestamped folder. #>
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Report, [Parameter(Mandatory)][string]$OutputDirectory)
 
@@ -1693,9 +2393,11 @@ function Export-CAReport {
     $mdPath = Join-Path $folder 'CAGapReport.md'
     $csvPath = Join-Path $folder 'CAGapFindings.csv'
     $jsonPath = Join-Path $folder 'CAGapReport.json'
+    $planPath = Join-Path $folder 'CAGapRemediationPlan.md'
 
     Set-Content -LiteralPath $htmlPath -Value (ConvertTo-CAHtmlReport -Report $Report) -Encoding UTF8
     Set-Content -LiteralPath $mdPath -Value (ConvertTo-CAMarkdownReport -Report $Report) -Encoding UTF8
+    Set-Content -LiteralPath $planPath -Value (ConvertTo-CARemediationPlanMarkdown -Report $Report) -Encoding UTF8
     $csvRows = @($Report.Findings | ForEach-Object {
             [PSCustomObject]@{ Status = $_.Status; Section = $_.Section; Check = $_.Check; Detail = $_.Detail; Remediation = $_.Remediation }
         })
@@ -1707,7 +2409,7 @@ function Export-CAReport {
     }
     Set-Content -LiteralPath $jsonPath -Value (ConvertTo-Json -InputObject $Report -Depth 10) -Encoding UTF8
 
-    return [PSCustomObject]@{ Folder = $folder; Html = $htmlPath; Markdown = $mdPath; Csv = $csvPath; Json = $jsonPath }
+    return [PSCustomObject]@{ Folder = $folder; Html = $htmlPath; Markdown = $mdPath; Csv = $csvPath; Json = $jsonPath; RemediationPlan = $planPath }
 }
 
 # ===================================================================================================
@@ -1718,10 +2420,72 @@ if ($SelfTest) {
     $outDir = if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory } else { Join-Path -Path $PSScriptRoot -ChildPath 'Reports' }
     $sampleData = Get-CASampleData
     $sampleReport = Invoke-CAGapAnalysis -Data $sampleData
+    $sampleReport = Add-CAReportDrift -Report $sampleReport -OutputDirectory $outDir -TenantId ([string]$sampleData.TenantId) -IsSample $true
     $sampleExport = Export-CAReport -Report $sampleReport -OutputDirectory $outDir
     Write-Host ("SelfTest: sample analysis produced {0} finding(s): {1} critical, {2} warning, {3} OK." -f $sampleReport.Summary.FindingsTotal, $sampleReport.Summary.FindingsCritical, $sampleReport.Summary.FindingsWarning, $sampleReport.Summary.FindingsOk)
     Write-Host ("SelfTest: MFA coverage {0}% ({1}/{2}); legacy status {3}; uncovered {4}." -f $sampleReport.Summary.MfaCoveredPercent, $sampleReport.Summary.MfaCoveredUsers, $sampleReport.Summary.EnabledMembers, $sampleReport.Summary.LegacyStatus, $sampleReport.Summary.UncoveredCount)
-    Write-Host ("SelfTest: exports written to {0}" -f $sampleExport.Folder)
+    Write-Host ("SelfTest: workloads {0} enforced / {1} total; named locations {2} ({3} trusted); report-only policies matched {4} across {5} sign-in(s)." -f $sampleReport.Summary.WorkloadsEnforced, $sampleReport.Summary.WorkloadsTotal, $sampleReport.Summary.NamedLocationsTotal, $sampleReport.Summary.NamedLocationsTrusted, $sampleReport.Summary.ReportOnlyPoliciesMatched, $sampleReport.Summary.ReportOnlyMatchedSignIns)
+    if ($sampleReport.Drift -and $sampleReport.Drift.Compared) {
+        Write-Host ("SelfTest: drift vs previous report: {0} new, {1} resolved, {2} changed, {3} unchanged." -f $sampleReport.Drift.NewCount, $sampleReport.Drift.ResolvedCount, $sampleReport.Drift.ChangedCount, $sampleReport.Drift.UnchangedCount)
+    }
+    Write-Host ("SelfTest: exports written to {0} (including {1})" -f $sampleExport.Folder, (Split-Path -Leaf $sampleExport.RemediationPlan))
+    return
+}
+
+# ===================================================================================================
+# UNATTENDED / SCHEDULED MODE (app-only auth, headless, optional Teams webhook)
+# ===================================================================================================
+
+if ($Unattended) {
+    $outDir = if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory } else { Join-Path -Path $PSScriptRoot -ChildPath 'Reports' }
+    $secret = $ClientSecret
+    if ([string]::IsNullOrWhiteSpace($secret)) { $secret = [Environment]::GetEnvironmentVariable('CAGAP_CLIENT_SECRET') }
+    $webhook = $TeamsWebhookUrl
+    if ([string]::IsNullOrWhiteSpace($webhook)) { $webhook = [Environment]::GetEnvironmentVariable('CAGAP_TEAMS_WEBHOOK') }
+    if ([string]::IsNullOrWhiteSpace($TenantId) -or [string]::IsNullOrWhiteSpace($ClientId)) {
+        throw 'Unattended mode requires -TenantId and -ClientId.'
+    }
+    if ([string]::IsNullOrWhiteSpace($CertificateThumbprint) -and [string]::IsNullOrWhiteSpace($secret)) {
+        throw 'Unattended mode requires -CertificateThumbprint or -ClientSecret (or the CAGAP_CLIENT_SECRET environment variable).'
+    }
+    $headlessSync = [hashtable]::Synchronized(@{
+            LogQueue       = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]')
+            Headless       = $true
+            Status         = 'Starting unattended run...'
+            Busy           = $false
+            GraphConnected = $false
+            GraphAccount   = $null
+            GraphTenantId  = $null
+            GraphScopes    = @()
+            MissingScopes  = @()
+            GraphAppOnly   = $true
+            TenantName     = $null
+            Data           = $null
+            Report         = $null
+            LastExport     = $null
+            LastError      = $null
+        })
+    Write-Host ("Unattended: CA Gap Analyzer v{0} starting app-only run for tenant {1}." -f $script:ToolVersion, $TenantId)
+    Connect-CAGraph -Sync $headlessSync -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -ClientSecret $secret -AppOnly
+    if (-not $headlessSync.GraphConnected) { throw ("Graph connection failed: {0}" -f $headlessSync.LastError) }
+    $data = Get-CALiveData -Sync $headlessSync -SignInDays $SignInDays
+    $report = Invoke-CAGapAnalysis -Data $data -MfaGoodPercent $MfaGoodPercent -MfaWarnPercent $MfaWarnPercent -StalePolicyDays $StalePolicyDays -SignInDays $SignInDays
+    $report = Add-CAReportDrift -Report $report -OutputDirectory $outDir -TenantId ([string]$data.TenantId) -IsSample $false
+    $export = Export-CAReport -Report $report -OutputDirectory $outDir
+    Write-Host ("Unattended: MFA coverage {0}% ({1}/{2}); legacy status {3}; uncovered {4}; findings {5} critical / {6} warning / {7} OK." -f $report.Summary.MfaCoveredPercent, $report.Summary.MfaCoveredUsers, $report.Summary.EnabledMembers, $report.Summary.LegacyStatus, $report.Summary.UncoveredCount, $report.Summary.FindingsCritical, $report.Summary.FindingsWarning, $report.Summary.FindingsOk)
+    if ($report.Drift -and $report.Drift.Compared) {
+        Write-Host ("Unattended: drift vs previous report: {0} new, {1} resolved, {2} changed, {3} unchanged." -f $report.Drift.NewCount, $report.Drift.ResolvedCount, $report.Drift.ChangedCount, $report.Drift.UnchangedCount)
+    }
+    Write-Host ("Unattended: exports written to {0}" -f $export.Folder)
+    if (-not [string]::IsNullOrWhiteSpace($webhook)) {
+        try {
+            Send-CATeamsSummary -WebhookUrl $webhook -Report $report -ExportFolder $export.Folder
+            Write-Host 'Unattended: Teams webhook summary posted.'
+        } catch {
+            Write-Host ("Unattended: Teams webhook summary failed: {0}" -f (Get-CAErrorText $_))
+        }
+    }
+    try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch { }
     return
 }
 
@@ -1844,7 +2608,7 @@ $mainXaml = @'
         </StackPanel>
         <StackPanel Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center">
           <TextBlock x:Name="HeaderOperatorText" Text="Not connected" Foreground="#FFFFFF" FontSize="12" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" MaxWidth="420"/>
-          <TextBlock Text="v1.0.0" Foreground="#8FA9C4" FontSize="11" HorizontalAlignment="Right" Margin="0,3,0,0"/>
+          <TextBlock x:Name="HeaderVersionText" Text="v1.2.0" Foreground="#8FA9C4" FontSize="11" HorizontalAlignment="Right" Margin="0,3,0,0"/>
         </StackPanel>
       </Grid>
     </Border>
@@ -1903,7 +2667,19 @@ $mainXaml = @'
     <!-- Tabs -->
     <TabControl x:Name="MainTabs" Grid.Row="4" Margin="20,6,20,8" Background="#FFFFFF" BorderBrush="#DCE3EB">
       <TabItem Header="Findings &amp; Remediation">
-        <DataGrid x:Name="FindingsGrid">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <Border Grid.Row="0" Background="#F8FAFC" BorderBrush="#DCE3EB" BorderThickness="0,0,0,1" Padding="10,6">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="Status" Style="{StaticResource Hint}" Margin="0,0,4,0"/>
+              <ComboBox x:Name="StatusFilterCombo" Width="120" Height="26" Margin="0,0,12,0"/>
+              <TextBlock Text="Section" Style="{StaticResource Hint}" Margin="0,0,4,0"/>
+              <ComboBox x:Name="SectionFilterCombo" Width="190" Height="26" Margin="0,0,12,0"/>
+              <CheckBox x:Name="BaselineNotEnforcedCheck" Content="Baseline not enforced only" VerticalAlignment="Center" Margin="0,0,12,0"/>
+              <TextBlock x:Name="FindingsFilterText" Text="" Style="{StaticResource Hint}"/>
+            </StackPanel>
+          </Border>
+          <DataGrid x:Name="FindingsGrid" Grid.Row="1">
           <DataGrid.Columns>
             <DataGridTemplateColumn Header="Status" Width="90">
               <DataGridTemplateColumn.CellTemplate>
@@ -1929,6 +2705,7 @@ $mainXaml = @'
             <DataGridTextColumn Header="Remediation" Binding="{Binding Remediation}" Width="320"/>
           </DataGrid.Columns>
         </DataGrid>
+        </Grid>
       </TabItem>
       <TabItem Header="Microsoft Baseline">
         <DataGrid x:Name="BaselineGrid">
@@ -1958,6 +2735,111 @@ $mainXaml = @'
             <DataGridTextColumn Header="Recommendation" Binding="{Binding Recommendation}" Width="320"/>
           </DataGrid.Columns>
         </DataGrid>
+      </TabItem>
+      <TabItem Header="Workload Coverage">
+        <DataGrid x:Name="WorkloadsGrid">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Workload" Binding="{Binding Workload}" Width="210"/>
+            <DataGridTextColumn Header="Enforced policies" Binding="{Binding EnforcedPolicies}" Width="230"/>
+            <DataGridTextColumn Header="Report-only policies" Binding="{Binding ReportOnlyPolicies}" Width="200"/>
+            <DataGridTextColumn Header="Covered" Binding="{Binding CoveredMembers}" Width="70"/>
+            <DataGridTextColumn Header="Total" Binding="{Binding TotalMembers}" Width="60"/>
+            <DataGridTextColumn Header="Coverage %" Binding="{Binding CoveragePercent}" Width="80"/>
+            <DataGridTemplateColumn Header="Status" Width="110">
+              <DataGridTemplateColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding Status}" FontWeight="Bold">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Setter Property="Foreground" Value="#1F2D3D"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding Status}" Value="Enforced"><Setter Property="Foreground" Value="#0F7B3E"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Status}" Value="Partial"><Setter Property="Foreground" Value="#B25E09"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Status}" Value="Report-only"><Setter Property="Foreground" Value="#B25E09"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Status}" Value="Not configured"><Setter Property="Foreground" Value="#B42318"/></DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                </DataTemplate>
+              </DataGridTemplateColumn.CellTemplate>
+            </DataGridTemplateColumn>
+            <DataGridTextColumn Header="App IDs" Binding="{Binding AppIds}" Width="*"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+      <TabItem Header="Report-only Impact">
+        <DataGrid x:Name="ReportOnlyGrid">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Policy" Binding="{Binding Policy}" Width="240"/>
+            <DataGridTextColumn Header="Matched sign-ins" Binding="{Binding MatchedSignIns}" Width="110"/>
+            <DataGridTextColumn Header="Users" Binding="{Binding Users}" Width="60"/>
+            <DataGridTextColumn Header="User breakdown" Binding="{Binding UserBreakdown}" Width="260"/>
+            <DataGridTextColumn Header="Apps" Binding="{Binding Apps}" Width="55"/>
+            <DataGridTextColumn Header="App breakdown" Binding="{Binding AppBreakdown}" Width="*"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+      <TabItem Header="Named Locations">
+        <DataGrid x:Name="NamedLocationsGrid">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Name" Binding="{Binding DisplayName}" Width="200"/>
+            <DataGridTextColumn Header="Type" Binding="{Binding Type}" Width="80"/>
+            <DataGridTemplateColumn Header="Trusted" Width="75">
+              <DataGridTemplateColumn.CellTemplate>
+                <DataTemplate>
+                  <TextBlock Text="{Binding Trusted}" FontWeight="Bold">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Setter Property="Foreground" Value="#1F2D3D"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding Trusted}" Value="Yes"><Setter Property="Foreground" Value="#0F7B3E"/></DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                </DataTemplate>
+              </DataGridTemplateColumn.CellTemplate>
+            </DataGridTemplateColumn>
+            <DataGridTextColumn Header="Ranges / countries" Binding="{Binding Details}" Width="*"/>
+            <DataGridTextColumn Header="Referenced by" Binding="{Binding ReferencedBy}" Width="280"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+      <TabItem Header="Drift">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+          <Border Grid.Row="0" Background="#F8FAFC" BorderBrush="#DCE3EB" BorderThickness="0,0,0,1" Padding="10,6">
+            <TextBlock x:Name="DriftSummaryText" Text="No previous report found in the output folder." Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+          </Border>
+          <DataGrid x:Name="DriftGrid" Grid.Row="1">
+            <DataGrid.Columns>
+              <DataGridTemplateColumn Header="Change" Width="90">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <TextBlock Text="{Binding Change}" FontWeight="Bold">
+                      <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                          <Setter Property="Foreground" Value="#1F2D3D"/>
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding Change}" Value="New"><Setter Property="Foreground" Value="#B42318"/></DataTrigger>
+                            <DataTrigger Binding="{Binding Change}" Value="Changed"><Setter Property="Foreground" Value="#B25E09"/></DataTrigger>
+                            <DataTrigger Binding="{Binding Change}" Value="Resolved"><Setter Property="Foreground" Value="#0F7B3E"/></DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </TextBlock.Style>
+                    </TextBlock>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="80"/>
+              <DataGridTextColumn Header="Previous status" Binding="{Binding PreviousStatus}" Width="100"/>
+              <DataGridTextColumn Header="Section" Binding="{Binding Section}" Width="150"/>
+              <DataGridTextColumn Header="Check" Binding="{Binding Check}" Width="240"/>
+              <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="*"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
       </TabItem>
       <TabItem Header="Privileged Accounts">
         <DataGrid x:Name="AdminsGrid">
@@ -2002,6 +2884,7 @@ $mainXaml = @'
             <DataGridTextColumn Header="Included users" Binding="{Binding IncludedUsers}" Width="200"/>
             <DataGridTextColumn Header="Excluded users" Binding="{Binding ExcludedUsers}" Width="160"/>
             <DataGridTextColumn Header="Apps" Binding="{Binding IncludedApps}" Width="100"/>
+            <DataGridTextColumn Header="Locations" Binding="{Binding Locations}" Width="220"/>
             <DataGridTextColumn Header="Client apps" Binding="{Binding ClientAppTypes}" Width="150"/>
             <DataGridTextColumn Header="Grant controls" Binding="{Binding GrantControls}" Width="150"/>
             <DataGridTextColumn Header="Modified" Binding="{Binding Modified}" Width="85"/>
@@ -2050,7 +2933,9 @@ $controlNames = @(
     'CardAdmin', 'CardAdminValue', 'CardAdminSub',
     'CardLegacy', 'CardLegacyValue', 'CardLegacySub', 'CardPolicy', 'CardPolicyValue', 'CardPolicySub',
     'CardUncovered', 'CardUncoveredValue', 'CardUncoveredSub', 'CardFindings', 'CardFindingsValue', 'CardFindingsSub',
-    'MainTabs', 'FindingsGrid', 'BaselineGrid', 'AdminsGrid', 'UncoveredGrid', 'UnregisteredGrid', 'PoliciesGrid', 'LegacyGrid', 'LogBox'
+    'MainTabs', 'FindingsGrid', 'BaselineGrid', 'AdminsGrid', 'UncoveredGrid', 'UnregisteredGrid', 'PoliciesGrid', 'LegacyGrid', 'LogBox',
+    'HeaderVersionText', 'StatusFilterCombo', 'SectionFilterCombo', 'BaselineNotEnforcedCheck', 'FindingsFilterText',
+    'WorkloadsGrid', 'ReportOnlyGrid', 'NamedLocationsGrid', 'DriftGrid', 'DriftSummaryText'
 )
 foreach ($controlName in $controlNames) {
     $control = $window.FindName($controlName)
@@ -2070,10 +2955,15 @@ $script:Timer = $null
 # ---- Background worker runspace ---------------------------------------------------------------------
 $workerFunctionNames = @(
     'Get-CAErrorText', 'Write-CALog', 'Initialize-CAWorker', 'Connect-CAGraph', 'Get-CAGraphCollection',
+    'Get-CAGraphRetryDelay', 'Test-CATransientGraphError', 'Invoke-CAGraphRequest',
+    'Get-CAWorkloadDefinition', 'Get-CARequiredGraphScope',
     'ConvertTo-CANormalizedPolicy', 'Get-CALiveData', 'Get-CASampleData', 'Test-CAIsBreakGlass',
-    'Get-CAPolicyUserMatch', 'Test-CAPhishingResistantMethod', 'Test-CAPolicyGrantsMfa', 'Test-CAPolicyIsPhishingResistant', 'Test-CAPolicyFullScope', 'Get-CAPolicyDisplayState', 'Invoke-CAGapAnalysis',
+    'Get-CAPolicyUserMatch', 'Test-CAPhishingResistantMethod', 'Test-CAPolicyGrantsMfa', 'Test-CAPolicyIsPhishingResistant', 'Test-CAPolicyFullScope', 'Get-CAPolicyDisplayState',
+    'Test-CAPolicyCoversWorkload', 'Get-CANamedLocationTypeText', 'Get-CANamedLocationDetail', 'Get-CALocationDisplayText',
+    'Get-CARemediationOwner', 'Get-CAReportFindingKey', 'Compare-CAReport', 'Get-CALatestPreviousReport', 'Add-CAReportDrift',
+    'ConvertTo-CATeamsPayload', 'Send-CATeamsSummary', 'Invoke-CAGapAnalysis',
     'ConvertTo-CAHtmlText', 'ConvertTo-CAStatusClass', 'ConvertTo-CAHtmlTable', 'ConvertTo-CAHtmlReport',
-    'ConvertTo-CAMarkdownReport', 'Export-CAReport'
+    'ConvertTo-CAMarkdownReport', 'ConvertTo-CARemediationPlanMarkdown', 'Export-CAReport'
 )
 
 $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -2149,6 +3039,36 @@ function Set-CACardState {
     }
 }
 
+function Update-CAFindingsFilter {
+    $report = $script:Sync.Report
+    if ($null -eq $report) { return }
+    $all = @($report.Findings)
+    $statusSel = 'All statuses'
+    try { if ($script:StatusFilterCombo.SelectedItem) { $statusSel = [string]$script:StatusFilterCombo.SelectedItem } } catch { }
+    $sectionSel = 'All sections'
+    try { if ($script:SectionFilterCombo.SelectedItem) { $sectionSel = [string]$script:SectionFilterCombo.SelectedItem } } catch { }
+    $baselineOnly = $false
+    try { $baselineOnly = [bool]$script:BaselineNotEnforcedCheck.IsChecked } catch { }
+    $notEnforced = @{}
+    if ($baselineOnly) {
+        foreach ($b in @($report.Baseline)) {
+            if ([string]$b.Status -ne 'Enforced') { $notEnforced[[string]$b.Template] = $true }
+        }
+    }
+    $filtered = @($all | Where-Object {
+            $f = $_
+            if ($baselineOnly) {
+                if ([string]$f.Section -ne 'Microsoft Baseline') { return $false }
+                if (-not $notEnforced.ContainsKey([string]$f.Check)) { return $false }
+            }
+            if ($statusSel -ne 'All statuses' -and [string]$f.Status -ne $statusSel) { return $false }
+            if ($sectionSel -ne 'All sections' -and [string]$f.Section -ne $sectionSel) { return $false }
+            return $true
+        })
+    $script:FindingsGrid.ItemsSource = $filtered
+    $script:FindingsFilterText.Text = ("Showing {0} of {1} finding(s)." -f $filtered.Count, $all.Count)
+}
+
 function Update-CAUiFromSync {
     $s = $script:Sync
     if ($s.GraphConnected) {
@@ -2194,18 +3114,40 @@ function Update-CAUiFromSync {
     Set-CACardState -Border $script:CardUncovered -State $(if ($sum.UncoveredCount -eq 0) { 'ok' } else { 'warning' })
 
     $script:CardFindingsValue.Text = ("{0} critical · {1} warning" -f $sum.FindingsCritical, $sum.FindingsWarning)
-    $script:CardFindingsSub.Text = ("{0} OK check(s)" -f $sum.FindingsOk)
+    $drift = $report.Drift
+    if ($drift -and $drift.Compared) {
+        $script:CardFindingsSub.Text = ("{0} new · {1} resolved vs previous · {2} OK" -f $drift.NewCount, $drift.ResolvedCount, $sum.FindingsOk)
+    } else {
+        $script:CardFindingsSub.Text = ("{0} OK check(s)" -f $sum.FindingsOk)
+    }
     $findingsState = 'ok'
     if ($sum.FindingsCritical -gt 0) { $findingsState = 'critical' } elseif ($sum.FindingsWarning -gt 0) { $findingsState = 'warning' }
     Set-CACardState -Border $script:CardFindings -State $findingsState
 
-    $script:FindingsGrid.ItemsSource = @($report.Findings)
+    $sectionItems = @('All sections') + @($report.Findings | ForEach-Object { [string]$_.Section } | Sort-Object -Unique)
+    $prevSection = $null
+    try { if ($script:SectionFilterCombo.SelectedItem) { $prevSection = [string]$script:SectionFilterCombo.SelectedItem } } catch { }
+    $script:SectionFilterCombo.ItemsSource = $sectionItems
+    if ($prevSection -and $sectionItems -contains $prevSection) { $script:SectionFilterCombo.SelectedItem = $prevSection } else { $script:SectionFilterCombo.SelectedIndex = 0 }
+    Update-CAFindingsFilter
+
     $script:BaselineGrid.ItemsSource = @($report.Baseline)
+    $script:WorkloadsGrid.ItemsSource = @($report.Workloads)
+    $script:ReportOnlyGrid.ItemsSource = @($report.ReportOnlyImpact)
+    $script:NamedLocationsGrid.ItemsSource = @($report.NamedLocations)
     $script:AdminsGrid.ItemsSource = @($report.Admins)
     $script:UncoveredGrid.ItemsSource = @($report.UncoveredUsers)
     $script:UnregisteredGrid.ItemsSource = @($report.UnregisteredUsers)
     $script:PoliciesGrid.ItemsSource = @($report.Policies)
     $script:LegacyGrid.ItemsSource = @($report.LegacySignIns)
+    if ($drift -and $drift.Compared) {
+        $deltaText = if ($null -ne $drift.MfaCoveredPercentDelta) { (" MFA coverage delta: {0}%." -f $drift.MfaCoveredPercentDelta) } else { '' }
+        $script:DriftSummaryText.Text = ("Previous report: {0} ({1}). New: {2}; resolved: {3}; changed: {4}; unchanged: {5}.{6}" -f $drift.PreviousGeneratedAt, $drift.PreviousTenantName, $drift.NewCount, $drift.ResolvedCount, $drift.ChangedCount, $drift.UnchangedCount, $deltaText)
+        $script:DriftGrid.ItemsSource = @($drift.Items)
+    } else {
+        $script:DriftSummaryText.Text = 'No previous report found in the output folder for this tenant/mode. Drift appears after a second analysis or export.'
+        $script:DriftGrid.ItemsSource = @()
+    }
     $script:ExportButton.IsEnabled = $true
 }
 
@@ -2292,6 +3234,13 @@ function Invoke-CAUiTick {
 # ===================================================================================================
 
 $script:OutputInput.Text = $script:OutputDirectoryResolved
+$script:HeaderVersionText.Text = ("v{0}" -f $script:ToolVersion)
+$script:StatusFilterCombo.ItemsSource = @('All statuses', 'Critical', 'Warning', 'OK')
+$script:StatusFilterCombo.SelectedIndex = 0
+
+$script:StatusFilterCombo.Add_SelectionChanged({ try { Update-CAFindingsFilter } catch { } })
+$script:SectionFilterCombo.Add_SelectionChanged({ try { Update-CAFindingsFilter } catch { } })
+$script:BaselineNotEnforcedCheck.Add_Click({ try { Update-CAFindingsFilter } catch { } })
 
 $script:GraphConnectButton.Add_Click({
         $tenant = ([string]$script:TenantInput.Text).Trim()
@@ -2307,8 +3256,10 @@ $script:SampleButton.Add_Click({
         if ($warn -ge $good) { $warn = [math]::Max(0, $good - 10) }
         $stale = Get-CAIntInput -TextBox $script:StaleDaysInput -Default 180 -Min 1 -Max 3650
         $signInDays = Get-CAIntInput -TextBox $script:SignInDaysInput -Default 7 -Min 1 -Max 90
-        Start-CAUiOperation -Name 'Analysis' -StartMessage 'Running analysis on built-in sample data...' -Arguments @($script:Sync, $true, $good, $warn, $stale, $signInDays) -Script {
-            param($SyncArg, $UseSample, $MfaGood, $MfaWarn, $StaleDays, $SignInDays)
+        $out = ([string]$script:OutputInput.Text).Trim()
+        if ([string]::IsNullOrWhiteSpace($out)) { $out = $script:OutputDirectoryResolved }
+        Start-CAUiOperation -Name 'Analysis' -StartMessage 'Running analysis on built-in sample data...' -Arguments @($script:Sync, $true, $good, $warn, $stale, $signInDays, $out) -Script {
+            param($SyncArg, $UseSample, $MfaGood, $MfaWarn, $StaleDays, $SignInDays, $OutDir)
             if ($UseSample) {
                 $data = Get-CASampleData
                 $SyncArg.Data = $data
@@ -2317,6 +3268,10 @@ $script:SampleButton.Add_Click({
                 $data = Get-CALiveData -Sync $SyncArg -SignInDays $SignInDays
             }
             $report = Invoke-CAGapAnalysis -Data $data -MfaGoodPercent $MfaGood -MfaWarnPercent $MfaWarn -StalePolicyDays $StaleDays -SignInDays $SignInDays
+            $report = Add-CAReportDrift -Report $report -OutputDirectory $OutDir -TenantId ([string]$data.TenantId) -IsSample ([bool]$data.IsSample)
+            if ($report.Drift -and $report.Drift.Compared) {
+                Write-CALog -Sync $SyncArg -Level 'INFO' -Category 'Drift' -Message ("Drift vs previous report: {0} new, {1} resolved, {2} changed, {3} unchanged." -f $report.Drift.NewCount, $report.Drift.ResolvedCount, $report.Drift.ChangedCount, $report.Drift.UnchangedCount)
+            }
             $SyncArg.Report = $report
             Write-CALog -Sync $SyncArg -Level 'OK' -Category 'Analysis' -Message ("Analysis complete: {0} critical, {1} warning, {2} OK finding(s)." -f $report.Summary.FindingsCritical, $report.Summary.FindingsWarning, $report.Summary.FindingsOk)
             $SyncArg.Status = ("Analysis complete ({0} critical, {1} warning)." -f $report.Summary.FindingsCritical, $report.Summary.FindingsWarning)
@@ -2333,10 +3288,16 @@ $script:RunButton.Add_Click({
         if ($warn -ge $good) { $warn = [math]::Max(0, $good - 10) }
         $stale = Get-CAIntInput -TextBox $script:StaleDaysInput -Default 180 -Min 1 -Max 3650
         $signInDays = Get-CAIntInput -TextBox $script:SignInDaysInput -Default 7 -Min 1 -Max 90
-        Start-CAUiOperation -Name 'Analysis' -StartMessage 'Collecting tenant data and analysing Conditional Access coverage...' -Arguments @($script:Sync, $good, $warn, $stale, $signInDays) -Script {
-            param($SyncArg, $MfaGood, $MfaWarn, $StaleDays, $SignInDays)
+        $out = ([string]$script:OutputInput.Text).Trim()
+        if ([string]::IsNullOrWhiteSpace($out)) { $out = $script:OutputDirectoryResolved }
+        Start-CAUiOperation -Name 'Analysis' -StartMessage 'Collecting tenant data and analysing Conditional Access coverage...' -Arguments @($script:Sync, $good, $warn, $stale, $signInDays, $out) -Script {
+            param($SyncArg, $MfaGood, $MfaWarn, $StaleDays, $SignInDays, $OutDir)
             $data = Get-CALiveData -Sync $SyncArg -SignInDays $SignInDays
             $report = Invoke-CAGapAnalysis -Data $data -MfaGoodPercent $MfaGood -MfaWarnPercent $MfaWarn -StalePolicyDays $StaleDays -SignInDays $SignInDays
+            $report = Add-CAReportDrift -Report $report -OutputDirectory $OutDir -TenantId ([string]$data.TenantId) -IsSample ([bool]$data.IsSample)
+            if ($report.Drift -and $report.Drift.Compared) {
+                Write-CALog -Sync $SyncArg -Level 'INFO' -Category 'Drift' -Message ("Drift vs previous report: {0} new, {1} resolved, {2} changed, {3} unchanged." -f $report.Drift.NewCount, $report.Drift.ResolvedCount, $report.Drift.ChangedCount, $report.Drift.UnchangedCount)
+            }
             $SyncArg.Report = $report
             Write-CALog -Sync $SyncArg -Level 'OK' -Category 'Analysis' -Message ("Analysis complete: {0} critical, {1} warning, {2} OK finding(s)." -f $report.Summary.FindingsCritical, $report.Summary.FindingsWarning, $report.Summary.FindingsOk)
             $SyncArg.Status = ("Analysis complete ({0} critical, {1} warning)." -f $report.Summary.FindingsCritical, $report.Summary.FindingsWarning)
@@ -2350,7 +3311,7 @@ $script:ExportButton.Add_Click({
         }
         $out = ([string]$script:OutputInput.Text).Trim()
         if ([string]::IsNullOrWhiteSpace($out)) { $out = $script:OutputDirectoryResolved }
-        Start-CAUiOperation -Name 'Export' -StartMessage 'Exporting HTML, Markdown, CSV and JSON reports...' -Arguments @($script:Sync, $out) -Script {
+        Start-CAUiOperation -Name 'Export' -StartMessage 'Exporting HTML, Markdown, CSV, JSON and remediation plan...' -Arguments @($script:Sync, $out) -Script {
             param($SyncArg, $OutDir)
             $result = Export-CAReport -Report $SyncArg.Report -OutputDirectory $OutDir
             $SyncArg.LastExport = $result

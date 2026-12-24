@@ -1,7 +1,7 @@
 # Conditional Access & MFA Gap Report (SAMPLE DATA)
 
 - **Tenant:** Contoso Ltd (Sample) (11111111-2222-3333-4444-555555555555)
-- **Generated:** 2026-12-24 00:59:19 (v1.1.0)
+- **Generated:** 2026-12-24 01:17:40 (v1.2.0)
 - **Thresholds:** MFA good >= 90%, MFA warn >= 60%, stale policy >= 180 days, sign-in window 7 day(s)
 
 ## Summary
@@ -26,8 +26,8 @@
 | MfaRegisteredPercent | 73.3 |
 | RegistrationAvailable | True |
 | UncoveredCount | 6 |
-| PoliciesTotal | 12 |
-| PoliciesEnabled | 8 |
+| PoliciesTotal | 13 |
+| PoliciesEnabled | 9 |
 | PoliciesReportOnly | 3 |
 | PoliciesDisabled | 1 |
 | LegacyStatus | Report-only |
@@ -40,10 +40,19 @@
 | BaselinePartial | 2 |
 | BaselineReportOnly | 4 |
 | BaselineNotConfigured | 6 |
+| NamedLocationsTotal | 2 |
+| NamedLocationsTrusted | 1 |
+| WorkloadsTotal | 6 |
+| WorkloadsEnforced | 1 |
+| WorkloadsPartial | 5 |
+| WorkloadsReportOnly | 0 |
+| WorkloadsNotConfigured | 0 |
+| ReportOnlyPoliciesMatched | 2 |
+| ReportOnlyMatchedSignIns | 3 |
 | FindingsCritical | 3 |
-| FindingsWarning | 21 |
-| FindingsOk | 3 |
-| FindingsTotal | 27 |
+| FindingsWarning | 22 |
+| FindingsOk | 4 |
+| FindingsTotal | 29 |
 
 ## Microsoft Baseline (Recommended Conditional Access Templates)
 
@@ -65,6 +74,25 @@
 | Zero Trust | Require approved client apps or app protection policies | Not configured | No policy requires an approved client app or app protection policy. | Create an enforced policy for mobile platforms (Android/iOS) requiring approved client apps or app protection policies (Intune MAM). |
 | Protect administrator | Require compliant or Microsoft Entra hybrid joined device for administrators | Partial | 2 of 4 admin account(s) covered; not covered: priya@contoso.com, carlos@contoso.com. | Extend the compliant/hybrid joined device policy to all admin roles. |
 
+## Workload Coverage Matrix
+
+| Workload | AppIds | EnforcedPolicies | ReportOnlyPolicies | CoveredMembers | TotalMembers | CoveragePercent | Status |
+|---|---|---|---|---|---|---|---|
+| Exchange Online | 00000002-0000-0ff1-ce00-000000000000 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments, Require MFA for Exchange Online | Require MFA for All Users (legacy pilot) | 15 | 15 | 100 | Enforced |
+| SharePoint Online / OneDrive | 00000003-0000-0ff1-ce00-000000000000 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments | Require MFA for All Users (legacy pilot) | 11 | 15 | 73.3 | Partial |
+| Microsoft Teams | cc15fd57-2c6c-4117-a88c-83b1d56b4bbe, 1fec8e78-bce4-4aaf-ab1b-5451cc387264 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments | Require MFA for All Users (legacy pilot) | 11 | 15 | 73.3 | Partial |
+| Azure management | 797f4846-ba00-4fd7-ba43-dac1f8f63013 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments | Require MFA for All Users (legacy pilot) | 11 | 15 | 73.3 | Partial |
+| Microsoft Admin Portals | c44b4083-3bb0-49c1-b47d-974e53cbdf3c, MicrosoftAdminPortals, 497effe9-df71-4043-a8bb-14cf78c4b63b, 00000006-0000-0ff1-ce00-000000000000, 80ccca67-54bd-44ab-8625-4b79c4dc7775 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments | Require MFA for All Users (legacy pilot) | 11 | 15 | 73.3 | Partial |
+| Microsoft Graph | 00000003-0000-0000-c000-000000000000 | Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments | Require MFA for All Users (legacy pilot) | 11 | 15 | 73.3 | Partial |
+
+## Report-only Impact Estimate
+
+| Policy | MatchedSignIns | Users | UserBreakdown | Apps | AppBreakdown |
+|---|---|---|---|---|---|
+| Block legacy authentication | 1 | 1 | ava@contoso.com (1) | 1 | Office 365 Exchange Online (1) |
+| Require MFA for All Users (legacy pilot) | 2 | 2 | noah@contoso.com (1), sophie@contoso.com (1) | 2 | Microsoft Teams (1), SharePoint Online (1) |
+| Require password change for high-risk users | 0 | 0 | (none) | 0 | (none) |
+
 ## Findings & Remediation
 
 | Status | Section | Check | Detail | Remediation |
@@ -83,7 +111,7 @@
 | OK | Exclusions | Admin exclusions in MFA policies | No non-break-glass admin account is excluded from an MFA policy it would otherwise match. | Keep exclusions limited to dedicated break-glass accounts. |
 | Warning | Guest Access | Guests not covered by enforced MFA | 2 of 2 enabled guest account(s) lack full enforced MFA coverage: guest@fabrikam.com, guest2@fabrikam.com. | Include guests in an enforced MFA policy (All users or a guest-targeted policy). |
 | Critical | Sign-in Evidence | Successful legacy authentication sign-ins detected | 3 successful legacy sign-in(s) from 3 account(s) in the last 7 day(s): ava@contoso.com, liam@contoso.com, tom@contoso.com. | Enable an enforced legacy authentication block policy and reset credentials for affected accounts. |
-| Warning | Sign-in Evidence | Successful sign-ins matched report-only policies | In the last 7 day(s): 'Block legacy authentication' matched 1 user(s). | Review the impact and enable these policies, or confirm they are intentionally report-only. |
+| Warning | Sign-in Evidence | Successful sign-ins matched report-only policies | In the last 7 day(s): 'Require MFA for All Users (legacy pilot)' matched 2 user(s) (2 successful sign-in(s); users: noah@contoso.com (1), sophie@contoso.com (1); apps: Microsoft Teams (1), SharePoint Online (1)); 'Block legacy authentication' matched 1 user(s) (1 successful sign-in(s); users: ava@contoso.com (1); apps: Office 365 Exchange Online (1)). | Review the impact and enable these policies, or confirm they are intentionally report-only. |
 | Warning | Microsoft Baseline | Require multifactor authentication for all users | [Report-only] Only report-only: Require MFA for All Users (legacy pilot) | Create an enforced policy targeting All users and All resources with the Require multifactor authentication grant (or Multifactor authentication strength); exclude only break-glass accounts. |
 | Warning | Microsoft Baseline | Require multifactor authentication for admins | [Partial] 3 of 4 admin account(s) covered; not covered: carlos@contoso.com. | Include all admin roles or an admin group in an enforced MFA policy; exclude only dedicated break-glass accounts. |
 | Warning | Microsoft Baseline | Require phishing-resistant multifactor authentication for administrators | [Not configured] No policy requires the built-in Phishing-resistant MFA authentication strength for admins. | Require the built-in Phishing-resistant MFA authentication strength (00000000-0000-0000-0000-000000000004) for admin roles after registering FIDO2 / Windows Hello for Business / certificate-based authentication. |
@@ -96,6 +124,8 @@
 | Warning | Microsoft Baseline | Require password change for high-risk users | [Report-only] Only report-only: Require password change for high-risk users | Requires Microsoft Entra ID P2. Create an enforced policy targeting All users and All cloud apps with user risk High, requiring a secure password change (or block access). |
 | Warning | Microsoft Baseline | Require approved client apps or app protection policies | [Not configured] No policy requires an approved client app or app protection policy. | Create an enforced policy for mobile platforms (Android/iOS) requiring approved client apps or app protection policies (Intune MAM). |
 | Warning | Microsoft Baseline | Require compliant or Microsoft Entra hybrid joined device for administrators | [Partial] 2 of 4 admin account(s) covered; not covered: priya@contoso.com, carlos@contoso.com. | Extend the compliant/hybrid joined device policy to all admin roles. |
+| OK | Named Locations | Named locations and trusted exclusions | 2 named location(s): Corporate Offices [IP, trusted] 198.51.100.0/24, 203.0.113.0/24; High Risk Countries [Country] Countries: CN, RU. Policies excluding trusted locations (AllTrusted or trusted named locations): Require MFA outside trusted locations, Protect security info registration. | Review named locations and policies that exclude AllTrusted or trusted named locations so partial coverage results are explainable and intentional. |
+| Warning | Workload Coverage | Workloads without full enforced MFA coverage | 5 of 6 tracked workload(s) are not fully covered by an enforced MFA policy: SharePoint Online / OneDrive (11/15 covered, 73.3%); Microsoft Teams (11/15 covered, 73.3%); Azure management (11/15 covered, 73.3%); Microsoft Admin Portals (11/15 covered, 73.3%); Microsoft Graph (11/15 covered, 73.3%). | Add or extend enforced MFA policies to cover each workload (or an all-cloud-apps policy) for all enabled members. |
 
 ## Privileged Accounts (active + PIM eligible)
 
@@ -107,16 +137,23 @@
 | John Smith | john@contoso.com | Active | Exchange Administrator | Full | Yes | No |
 | Priya Nair | priya@contoso.com | PIM eligible | User Administrator (eligible) | Full | Yes | No |
 
+## Named Locations and Trusted Exclusions
+
+| DisplayName | Type | Trusted | Details | ReferencedBy |
+|---|---|---|---|---|
+| Corporate Offices | IP | Yes | 198.51.100.0/24, 203.0.113.0/24 | (none) |
+| High Risk Countries | Country | No | Countries: CN, RU | (none) |
+
 ## Uncovered Accounts
 
 | DisplayName | UserPrincipalName | Type | IsAdmin | Roles | Coverage | Reason |
 |---|---|---|---|---|---|---|
-| Break Glass Admin | breakglass@contoso.com | Member | Yes | Global Administrator | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
-| Carlos Mendes | carlos@contoso.com | Member | Yes | Exchange Administrator | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
-| Guest Two | guest2@fabrikam.com | Guest | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
-| Guest User | guest@fabrikam.com | Guest | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
-| Noah Wilson | noah@contoso.com | Member | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
-| Oliver Davis | oliver@contoso.com | Member | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions). |
+| Break Glass Admin | breakglass@contoso.com | Member | Yes | Global Administrator | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
+| Carlos Mendes | carlos@contoso.com | Member | Yes | Exchange Administrator | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
+| Guest Two | guest2@fabrikam.com | Guest | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
+| Guest User | guest@fabrikam.com | Guest | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
+| Noah Wilson | noah@contoso.com | Member | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
+| Oliver Davis | oliver@contoso.com | Member | No |  | Partial | Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions). |
 
 ## MFA Not Registered
 
@@ -129,27 +166,28 @@
 
 ## Conditional Access Policies
 
-| DisplayName | State | IncludedUsers | ExcludedUsers | IncludedApps | ClientAppTypes | GrantControls | Modified | Notes |
-|---|---|---|---|---|---|---|---|---|
-| Require MFA for All Staff | Enabled | All Staff | 1 user(s), g-deleted-contractors (missing) | All cloud apps | all | mfa | 2026-11-09 | Missing group ref |
-| Require MFA and compliant device for admins | Enabled | IT Admins | 1 user(s) | All cloud apps | all | mfa AND compliantDevice | 2026-12-04 |  |
-| Block legacy authentication | Report-only | All users | (none) | All cloud apps | exchangeActiveSync, other | block | 2026-10-25 |  |
-| Require MFA for browser access - all users | Enabled | All users | (none) | All cloud apps | browser | mfa | 2026-09-25 |  |
-| Require MFA outside trusted locations | Enabled | All users | (none) | All cloud apps | all | mfa | 2026-08-26 |  |
-| Require MFA for All Users (legacy pilot) | Report-only | All users | (none) | All cloud apps | all | mfa | 2025-11-19 | Stale |
-| Finance MFA pilot | Disabled | All Staff | (none) | All cloud apps | all | mfa | 2025-08-11 | Disabled |
-| Draft policy - no assignments | Enabled | (none) | (none) | All cloud apps | all | mfa | 2026-12-09 | No assignments |
-| Protect security info registration | Enabled | All users | 1 user(s) | User action: Register security information | all | mfa | 2026-11-24 |  |
-| Block unsupported device platforms | Enabled | All users | (none) | All cloud apps | all | block | 2026-11-29 |  |
-| Require MFA for risky sign-ins | Enabled | All users | (none) | All cloud apps | all | mfa | 2026-11-14 |  |
-| Require password change for high-risk users | Report-only | All users | (none) | All cloud apps | all | passwordChange | 2026-11-04 |  |
+| DisplayName | State | IncludedUsers | ExcludedUsers | IncludedApps | Locations | ClientAppTypes | GrantControls | Modified | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| Require MFA for All Staff | Enabled | All Staff | 1 user(s), g-deleted-contractors (missing) | All cloud apps | Include: All; Exclude: (none) | all | mfa | 2026-11-09 | Missing group ref |
+| Require MFA and compliant device for admins | Enabled | IT Admins | 1 user(s) | All cloud apps | Include: All; Exclude: (none) | all | mfa AND compliantDevice | 2026-12-04 |  |
+| Block legacy authentication | Report-only | All users | (none) | All cloud apps | Include: All; Exclude: (none) | exchangeActiveSync, other | block | 2026-10-25 |  |
+| Require MFA for browser access - all users | Enabled | All users | (none) | All cloud apps | Include: All; Exclude: (none) | browser | mfa | 2026-09-25 |  |
+| Require MFA outside trusted locations | Enabled | All users | (none) | All cloud apps | Include: All; Exclude: All trusted locations [Corporate Offices] | all | mfa | 2026-08-26 | Excludes trusted locations (AllTrusted) |
+| Require MFA for All Users (legacy pilot) | Report-only | All users | (none) | All cloud apps | Include: All; Exclude: (none) | all | mfa | 2025-11-19 | Stale |
+| Finance MFA pilot | Disabled | All Staff | (none) | All cloud apps | Include: All; Exclude: (none) | all | mfa | 2025-08-11 | Disabled |
+| Draft policy - no assignments | Enabled | (none) | (none) | All cloud apps | Include: All; Exclude: (none) | all | mfa | 2026-12-09 | No assignments |
+| Protect security info registration | Enabled | All users | 1 user(s) | User action: Register security information | Include: All; Exclude: All trusted locations [Corporate Offices] | all | mfa | 2026-11-24 | Excludes trusted locations (AllTrusted) |
+| Block unsupported device platforms | Enabled | All users | (none) | All cloud apps | Include: All; Exclude: (none) | all | block | 2026-11-29 |  |
+| Require MFA for risky sign-ins | Enabled | All users | (none) | All cloud apps | Include: All; Exclude: (none) | all | mfa | 2026-11-14 |  |
+| Require password change for high-risk users | Report-only | All users | (none) | All cloud apps | Include: All; Exclude: (none) | all | passwordChange | 2026-11-04 |  |
+| Require MFA for Exchange Online | Enabled | All users | (none) | 1 app(s) | Include: All; Exclude: (none) | all | mfa | 2026-11-19 |  |
 
 ## Successful Legacy Authentication Sign-ins (last 7 day(s))
 
 | UserPrincipalName | App | ClientApp | Time | IPAddress |
 |---|---|---|---|---|
-| tom@contoso.com | Office 365 Exchange Online | IMAP4 | 2026-12-23T00:59:19.6872754+00:00 | 203.0.113.10 |
-| liam@contoso.com | Office 365 Exchange Online | POP3 | 2026-12-22T00:59:19.6872754+00:00 | 198.51.100.24 |
-| ava@contoso.com | Office 365 Exchange Online | IMAP4 | 2026-12-22T00:59:19.6872754+00:00 | 192.0.2.55 |
+| tom@contoso.com | Office 365 Exchange Online | IMAP4 | 2026-12-23T01:17:39.8463848+00:00 | 203.0.113.10 |
+| liam@contoso.com | Office 365 Exchange Online | POP3 | 2026-12-22T01:17:39.8463848+00:00 | 198.51.100.24 |
+| ava@contoso.com | Office 365 Exchange Online | IMAP4 | 2026-12-22T01:17:39.8463848+00:00 | 192.0.2.55 |
 
 

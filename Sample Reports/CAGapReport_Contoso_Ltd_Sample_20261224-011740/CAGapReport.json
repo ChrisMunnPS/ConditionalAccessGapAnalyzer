@@ -1,7 +1,7 @@
 {
   "Meta": {
-    "GeneratedAt": "2026-12-24 00:59:19",
-    "ToolVersion": "1.1.0",
+    "GeneratedAt": "2026-12-24 01:17:40",
+    "ToolVersion": "1.2.0",
     "TenantName": "Contoso Ltd (Sample)",
     "TenantId": "11111111-2222-3333-4444-555555555555",
     "IsSample": true,
@@ -32,8 +32,8 @@
     "MfaRegisteredPercent": 73.3,
     "RegistrationAvailable": true,
     "UncoveredCount": 6,
-    "PoliciesTotal": 12,
-    "PoliciesEnabled": 8,
+    "PoliciesTotal": 13,
+    "PoliciesEnabled": 9,
     "PoliciesReportOnly": 3,
     "PoliciesDisabled": 1,
     "LegacyStatus": "Report-only",
@@ -46,10 +46,19 @@
     "BaselinePartial": 2,
     "BaselineReportOnly": 4,
     "BaselineNotConfigured": 6,
+    "NamedLocationsTotal": 2,
+    "NamedLocationsTrusted": 1,
+    "WorkloadsTotal": 6,
+    "WorkloadsEnforced": 1,
+    "WorkloadsPartial": 5,
+    "WorkloadsReportOnly": 0,
+    "WorkloadsNotConfigured": 0,
+    "ReportOnlyPoliciesMatched": 2,
+    "ReportOnlyMatchedSignIns": 3,
     "FindingsCritical": 3,
-    "FindingsWarning": 21,
-    "FindingsOk": 3,
-    "FindingsTotal": 27
+    "FindingsWarning": 22,
+    "FindingsOk": 4,
+    "FindingsTotal": 29
   },
   "Findings": [
     {
@@ -154,7 +163,7 @@
       "Status": "Warning",
       "Section": "Sign-in Evidence",
       "Check": "Successful sign-ins matched report-only policies",
-      "Detail": "In the last 7 day(s): 'Block legacy authentication' matched 1 user(s).",
+      "Detail": "In the last 7 day(s): 'Require MFA for All Users (legacy pilot)' matched 2 user(s) (2 successful sign-in(s); users: noah@contoso.com (1), sophie@contoso.com (1); apps: Microsoft Teams (1), SharePoint Online (1)); 'Block legacy authentication' matched 1 user(s) (1 successful sign-in(s); users: ava@contoso.com (1); apps: Office 365 Exchange Online (1)).",
       "Remediation": "Review the impact and enable these policies, or confirm they are intentionally report-only."
     },
     {
@@ -240,6 +249,20 @@
       "Check": "Require compliant or Microsoft Entra hybrid joined device for administrators",
       "Detail": "[Partial] 2 of 4 admin account(s) covered; not covered: priya@contoso.com, carlos@contoso.com.",
       "Remediation": "Extend the compliant/hybrid joined device policy to all admin roles."
+    },
+    {
+      "Status": "OK",
+      "Section": "Named Locations",
+      "Check": "Named locations and trusted exclusions",
+      "Detail": "2 named location(s): Corporate Offices [IP, trusted] 198.51.100.0/24, 203.0.113.0/24; High Risk Countries [Country] Countries: CN, RU. Policies excluding trusted locations (AllTrusted or trusted named locations): Require MFA outside trusted locations, Protect security info registration.",
+      "Remediation": "Review named locations and policies that exclude AllTrusted or trusted named locations so partial coverage results are explainable and intentional."
+    },
+    {
+      "Status": "Warning",
+      "Section": "Workload Coverage",
+      "Check": "Workloads without full enforced MFA coverage",
+      "Detail": "5 of 6 tracked workload(s) are not fully covered by an enforced MFA policy: SharePoint Online / OneDrive (11/15 covered, 73.3%); Microsoft Teams (11/15 covered, 73.3%); Azure management (11/15 covered, 73.3%); Microsoft Admin Portals (11/15 covered, 73.3%); Microsoft Graph (11/15 covered, 73.3%).",
+      "Remediation": "Add or extend enforced MFA policies to cover each workload (or an all-cloud-apps policy) for all enabled members."
     }
   ],
   "Baseline": [
@@ -349,6 +372,110 @@
       "Recommendation": "Extend the compliant/hybrid joined device policy to all admin roles."
     }
   ],
+  "Workloads": [
+    {
+      "Workload": "Exchange Online",
+      "AppIds": "00000002-0000-0ff1-ce00-000000000000",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments, Require MFA for Exchange Online",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 15,
+      "TotalMembers": 15,
+      "CoveragePercent": 100.0,
+      "Status": "Enforced"
+    },
+    {
+      "Workload": "SharePoint Online / OneDrive",
+      "AppIds": "00000003-0000-0ff1-ce00-000000000000",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 11,
+      "TotalMembers": 15,
+      "CoveragePercent": 73.3,
+      "Status": "Partial"
+    },
+    {
+      "Workload": "Microsoft Teams",
+      "AppIds": "cc15fd57-2c6c-4117-a88c-83b1d56b4bbe, 1fec8e78-bce4-4aaf-ab1b-5451cc387264",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 11,
+      "TotalMembers": 15,
+      "CoveragePercent": 73.3,
+      "Status": "Partial"
+    },
+    {
+      "Workload": "Azure management",
+      "AppIds": "797f4846-ba00-4fd7-ba43-dac1f8f63013",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 11,
+      "TotalMembers": 15,
+      "CoveragePercent": 73.3,
+      "Status": "Partial"
+    },
+    {
+      "Workload": "Microsoft Admin Portals",
+      "AppIds": "c44b4083-3bb0-49c1-b47d-974e53cbdf3c, MicrosoftAdminPortals, 497effe9-df71-4043-a8bb-14cf78c4b63b, 00000006-0000-0ff1-ce00-000000000000, 80ccca67-54bd-44ab-8625-4b79c4dc7775",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 11,
+      "TotalMembers": 15,
+      "CoveragePercent": 73.3,
+      "Status": "Partial"
+    },
+    {
+      "Workload": "Microsoft Graph",
+      "AppIds": "00000003-0000-0000-c000-000000000000",
+      "EnforcedPolicies": "Require MFA for All Staff, Require MFA and compliant device for admins, Draft policy - no assignments",
+      "ReportOnlyPolicies": "Require MFA for All Users (legacy pilot)",
+      "CoveredMembers": 11,
+      "TotalMembers": 15,
+      "CoveragePercent": 73.3,
+      "Status": "Partial"
+    }
+  ],
+  "ReportOnlyImpact": [
+    {
+      "Policy": "Block legacy authentication",
+      "MatchedSignIns": 1,
+      "Users": 1,
+      "UserBreakdown": "ava@contoso.com (1)",
+      "Apps": 1,
+      "AppBreakdown": "Office 365 Exchange Online (1)"
+    },
+    {
+      "Policy": "Require MFA for All Users (legacy pilot)",
+      "MatchedSignIns": 2,
+      "Users": 2,
+      "UserBreakdown": "noah@contoso.com (1), sophie@contoso.com (1)",
+      "Apps": 2,
+      "AppBreakdown": "Microsoft Teams (1), SharePoint Online (1)"
+    },
+    {
+      "Policy": "Require password change for high-risk users",
+      "MatchedSignIns": 0,
+      "Users": 0,
+      "UserBreakdown": "(none)",
+      "Apps": 0,
+      "AppBreakdown": "(none)"
+    }
+  ],
+  "NamedLocations": [
+    {
+      "DisplayName": "Corporate Offices",
+      "Type": "IP",
+      "Trusted": "Yes",
+      "Details": "198.51.100.0/24, 203.0.113.0/24",
+      "ReferencedBy": "(none)"
+    },
+    {
+      "DisplayName": "High Risk Countries",
+      "Type": "Country",
+      "Trusted": "No",
+      "Details": "Countries: CN, RU",
+      "ReferencedBy": "(none)"
+    }
+  ],
   "Admins": [
     {
       "DisplayName": "Break Glass Admin",
@@ -403,6 +530,7 @@
       "IncludedUsers": "All Staff",
       "ExcludedUsers": "1 user(s), g-deleted-contractors (missing)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2026-11-09",
@@ -414,6 +542,7 @@
       "IncludedUsers": "IT Admins",
       "ExcludedUsers": "1 user(s)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa AND compliantDevice",
       "Modified": "2026-12-04",
@@ -425,6 +554,7 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "exchangeActiveSync, other",
       "GrantControls": "block",
       "Modified": "2026-10-25",
@@ -436,6 +566,7 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "browser",
       "GrantControls": "mfa",
       "Modified": "2026-09-25",
@@ -447,10 +578,11 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: All trusted locations [Corporate Offices]",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2026-08-26",
-      "Notes": ""
+      "Notes": "Excludes trusted locations (AllTrusted)"
     },
     {
       "DisplayName": "Require MFA for All Users (legacy pilot)",
@@ -458,6 +590,7 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2025-11-19",
@@ -469,6 +602,7 @@
       "IncludedUsers": "All Staff",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2025-08-11",
@@ -480,6 +614,7 @@
       "IncludedUsers": "(none)",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2026-12-09",
@@ -491,10 +626,11 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "1 user(s)",
       "IncludedApps": "User action: Register security information",
+      "Locations": "Include: All; Exclude: All trusted locations [Corporate Offices]",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2026-11-24",
-      "Notes": ""
+      "Notes": "Excludes trusted locations (AllTrusted)"
     },
     {
       "DisplayName": "Block unsupported device platforms",
@@ -502,6 +638,7 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "block",
       "Modified": "2026-11-29",
@@ -513,6 +650,7 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "mfa",
       "Modified": "2026-11-14",
@@ -524,12 +662,26 @@
       "IncludedUsers": "All users",
       "ExcludedUsers": "(none)",
       "IncludedApps": "All cloud apps",
+      "Locations": "Include: All; Exclude: (none)",
       "ClientAppTypes": "all",
       "GrantControls": "passwordChange",
       "Modified": "2026-11-04",
       "Notes": ""
+    },
+    {
+      "DisplayName": "Require MFA for Exchange Online",
+      "State": "Enabled",
+      "IncludedUsers": "All users",
+      "ExcludedUsers": "(none)",
+      "IncludedApps": "1 app(s)",
+      "Locations": "Include: All; Exclude: (none)",
+      "ClientAppTypes": "all",
+      "GrantControls": "mfa",
+      "Modified": "2026-11-19",
+      "Notes": ""
     }
   ],
+  "Drift": null,
   "UncoveredUsers": [
     {
       "DisplayName": "Break Glass Admin",
@@ -538,7 +690,7 @@
       "IsAdmin": "Yes",
       "Roles": "Global Administrator",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     },
     {
       "DisplayName": "Carlos Mendes",
@@ -547,7 +699,7 @@
       "IsAdmin": "Yes",
       "Roles": "Exchange Administrator",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     },
     {
       "DisplayName": "Guest Two",
@@ -556,7 +708,7 @@
       "IsAdmin": "No",
       "Roles": "",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     },
     {
       "DisplayName": "Guest User",
@@ -565,7 +717,7 @@
       "IsAdmin": "No",
       "Roles": "",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     },
     {
       "DisplayName": "Noah Wilson",
@@ -574,7 +726,7 @@
       "IsAdmin": "No",
       "Roles": "",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     },
     {
       "DisplayName": "Oliver Davis",
@@ -583,7 +735,7 @@
       "IsAdmin": "No",
       "Roles": "",
       "Coverage": "Partial",
-      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins (limited by client apps, platforms, locations, applications or exclusions)."
+      "Reason": "Only partial coverage from: Require MFA for browser access - all users, Require MFA outside trusted locations, Protect security info registration, Require MFA for risky sign-ins, Require MFA for Exchange Online (limited by client apps, platforms, locations, applications or exclusions)."
     }
   ],
   "UnregisteredUsers": [
@@ -613,21 +765,21 @@
       "UserPrincipalName": "tom@contoso.com",
       "App": "Office 365 Exchange Online",
       "ClientApp": "IMAP4",
-      "Time": "2026-12-23T00:59:19.6872754+00:00",
+      "Time": "2026-12-23T01:17:39.8463848+00:00",
       "IPAddress": "203.0.113.10"
     },
     {
       "UserPrincipalName": "liam@contoso.com",
       "App": "Office 365 Exchange Online",
       "ClientApp": "POP3",
-      "Time": "2026-12-22T00:59:19.6872754+00:00",
+      "Time": "2026-12-22T01:17:39.8463848+00:00",
       "IPAddress": "198.51.100.24"
     },
     {
       "UserPrincipalName": "ava@contoso.com",
       "App": "Office 365 Exchange Online",
       "ClientApp": "IMAP4",
-      "Time": "2026-12-22T00:59:19.6872754+00:00",
+      "Time": "2026-12-22T01:17:39.8463848+00:00",
       "IPAddress": "192.0.2.55"
     }
   ]

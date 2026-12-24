@@ -11,6 +11,10 @@ It answers the questions a tenant report's policy list can't:
 - Which policies have **no assignments**, are **stale**, or reference **deleted groups/users/roles**?
 - Are non-break-glass admins excluded from MFA policies? Is there an accidental **block-all** policy?
 - Are guests covered? Do recent sign-ins show **successful legacy authentication** or successful matches against **report-only** policies?
+- Are **Exchange Online, SharePoint/OneDrive, Teams, Azure management, Microsoft Admin Portals and Microsoft Graph** each covered by enforced MFA — not just "All cloud apps"?
+- Which **named locations / trusted locations** explain partial coverage, and which policies exclude `AllTrusted` or trusted named locations?
+- What would enforcing each **report-only** policy have affected? (successful sign-ins, users and apps that matched it)
+- What **changed since the previous report** (new, resolved, changed and unchanged findings)?
 
 Part of the same family as `TenantConfigReport` (posture report) and `Invoke-TenantCleanup.ps1` (stale/disabled licence cleanup). This tool focuses on access-control coverage and never writes to the tenant.
 
@@ -36,6 +40,27 @@ Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
 - **Sign-in logs** (`/auditLogs/signIns`) need Entra ID P1/P2 (or an equivalent licence) and `AuditLog.Read.All`. If unavailable, the sign-in checks are skipped with a warning and the rest of the analysis still runs.
 - **MFA registration details** come from `/reports/authenticationMethods/userRegistrationDetails`. If unavailable, registration checks are skipped with a warning.
 - **PIM eligible admins** come from `/roleManagement/directory/roleEligibilityScheduleInstances` and require Entra ID P2 (plus `RoleManagement.Read.Directory`). If unavailable, a warning is recorded and active roles are still checked.
+- **Named locations** come from `/identity/conditionalAccess/namedLocations` and use `Policy.Read.All`. If unavailable, a warning is recorded and policy location IDs are shown as unresolved.
+
+### Unattended / scheduled runs (app-only)
+
+For scheduled tasks, Azure Automation or CI, run with app-only authentication. The same read permissions are needed as **Application** permissions (plus `Reports.Read.All` for authentication-method registration details) and admin consent must be granted:
+
+`Policy.Read.All` · `User.Read.All` · `Group.Read.All` · `Directory.Read.All` · `RoleManagement.Read.Directory` · `AuditLog.Read.All` · `Reports.Read.All`
+
+```powershell
+# Certificate (thumbprint in CurrentUser\My or LocalMachine\My)
+pwsh -STA -File .\CAGapAnalyzer-GUI.ps1 -Unattended -TenantId <tenant-id> -ClientId <app-id> -CertificateThumbprint <thumbprint> -OutputDirectory D:\Reports
+
+# Client secret from the CAGAP_CLIENT_SECRET environment variable (avoid putting secrets on the command line)
+$env:CAGAP_CLIENT_SECRET = '<secret>'
+pwsh -STA -File .\CAGapAnalyzer-GUI.ps1 -Unattended -TenantId <tenant-id> -ClientId <app-id> -OutputDirectory D:\Reports
+
+# Optional Teams incoming webhook summary (also read from CAGAP_TEAMS_WEBHOOK)
+pwsh -STA -File .\CAGapAnalyzer-GUI.ps1 -Unattended -TenantId <tenant-id> -ClientId <app-id> -CertificateThumbprint <thumbprint> -TeamsWebhookUrl 'https://...'
+```
+
+Unattended mode is read-only: it connects app-only, collects the same data, writes the same exports (plus drift against the latest matching report in the output folder), prints findings to the host and exits with a non-zero code on failure. No webhook is posted unless a URL is supplied. The interactive GUI remains delegated and interactive by default.
 
 ---
 
@@ -51,19 +76,21 @@ Parameters:
 
 | Parameter | Description |
 |---|---|
-| `-OutputDirectory <path>` | Folder where exported reports are written. Defaults to `.\Reports` next to the script. Can also be changed in the window. |
+| `-OutputDirectory <path>` | Folder where exported reports are written. Defaults to `.\Reports` next to the script. Can also be changed in the window. Also used to find the previous report for drift comparison. |
 | `-ValidateOnly` | Loads the XAML, binds controls, opens the worker runspace, verifies the injected functions and exits without showing the window. |
-| `-SelfTest` | Runs the built-in sample analysis and writes HTML/Markdown/CSV/JSON exports without opening the window (no sign-in). |
+| `-SelfTest` | Runs the built-in sample analysis and writes HTML/Markdown/CSV/JSON/remediation-plan exports without opening the window (no sign-in), including drift against the latest sample report in `-OutputDirectory`. |
+| `-Unattended` | Runs headless with app-only authentication for scheduled tasks / Azure Automation. Requires `-TenantId`, `-ClientId` and either `-CertificateThumbprint` or `-ClientSecret` / `CAGAP_CLIENT_SECRET`. |
+| `-MfaGoodPercent`, `-MfaWarnPercent`, `-StalePolicyDays`, `-SignInDays` | Default thresholds for unattended runs (same meaning as the GUI threshold boxes). |
 
 ### Using the window
 
 1. **Connect to Graph** (optionally enter a Tenant ID or domain first). The header shows the signed-in operator and tenant.
 2. Tune the **thresholds** if needed: MFA good %, MFA warn %, stale policy days, sign-in window days.
 3. Select **Run Analysis** to collect live data and analyse it. **Run Sample Analysis** runs the same analysis against built-in fictitious data with no tenant connection.
-4. Review the dashboard cards and tabs: **Findings & Remediation**, **Microsoft Baseline**, **Privileged Accounts**, **Uncovered Accounts**, **MFA Not Registered**, **Policies**, **Legacy Sign-ins**, **Log**.
-5. Select **Export Report** to write `CAGapReport.html`, `CAGapReport.md`, `CAGapFindings.csv` and `CAGapReport.json` into a timestamped folder under the output folder (Explorer opens automatically).
+4. Review the dashboard cards and tabs: **Findings & Remediation** (with status, section and "Baseline not enforced only" filters), **Microsoft Baseline**, **Workload Coverage**, **Report-only Impact**, **Named Locations**, **Drift**, **Privileged Accounts**, **Uncovered Accounts**, **MFA Not Registered**, **Policies**, **Legacy Sign-ins**, **Log**.
+5. Select **Export Report** to write `CAGapReport.html`, `CAGapReport.md`, `CAGapFindings.csv`, `CAGapReport.json` and `CAGapRemediationPlan.md` into a timestamped folder under the output folder (Explorer opens automatically).
 
-Everything is read-only; the tool never changes Conditional Access policies, users or roles.
+Everything is read-only; the tool never changes Conditional Access policies, users or roles. Graph collection retries throttled/transient responses using `Retry-After` (or capped exponential backoff) and adds a small delay between per-group membership calls.
 
 ---
 
@@ -78,8 +105,11 @@ Everything is read-only; the tool never changes Conditional Access policies, use
 | **Policy Hygiene** | Report-only policies with no enforced equivalent; enabled/report-only policies with no user/group/role or app assignments; policies not modified in `-StalePolicyDays`; references to unknown users, groups or role templates. |
 | **Exclusions** | Non-break-glass admins excluded from an MFA policy they would otherwise match; unconditional block policies covering All users / All apps with no exclusions, locations or platforms. |
 | **Guest Access** | Enabled guest accounts without full enforced MFA coverage. |
-| **Sign-in Evidence** | Successful legacy-auth sign-ins (`IMAP4`, `POP3`, `SMTP`, `Authenticated SMTP`, `Other clients`, `Exchange ActiveSync`) in the sign-in window; successful sign-ins whose applied policies were report-only (`reportOnly*` results). |
+| **Sign-in Evidence** | Successful legacy-auth sign-ins (`IMAP4`, `POP3`, `SMTP`, `Authenticated SMTP`, `Other clients`, `Exchange ActiveSync`) in the sign-in window; successful sign-ins whose applied policies were report-only (`reportOnly*` results), with an impact estimate per report-only policy (matched sign-ins, users, apps and breakdowns). |
 | **Microsoft Baseline** | Status (`Enforced` / `Partial` / `Report-only` / `Not configured`) of Microsoft's recommended Conditional Access policy templates. Every template that is not enforced adds a warning finding with remediation and is shown in the **Microsoft Baseline** tab and exported tables. |
+| **Named Locations** | Lists named locations (`ipNamedLocation` CIDR/IP ranges, `countryNamedLocation` countries) with their trusted flag and the policies referencing them; highlights policies excluding `AllTrusted` or trusted named locations in the policy inventory notes and locations text. |
+| **Workload Coverage** | Per-workload full-scope enforced MFA coverage for enabled members: **Exchange Online**, **SharePoint Online / OneDrive**, **Microsoft Teams**, **Azure management**, **Microsoft Admin Portals** and **Microsoft Graph** (satisfied by an all-cloud-apps MFA policy or a full-scope policy targeting the workload app ID). Warns for any workload not fully enforced. |
+| **Drift** | Compares findings with the latest previous `CAGapReport.json` for the same tenant and mode in the output folder: new, resolved, changed (status differs) and unchanged findings, plus the MFA coverage percentage delta. Shown in the **Drift** tab and HTML/Markdown exports. |
 
 ### Microsoft Conditional Access baseline
 
@@ -146,7 +176,19 @@ Every check produces a finding with **Status** (Critical / Warning / OK), **Sect
 - No enforced Conditional Access policies at all, or MFA coverage below the warn threshold
 - An unconditional block-all policy
 
-Typical warnings: MFA coverage/registration below target, report-only policies without an enforced equivalent, policies with no assignments, stale policies, missing object references, non-break-glass admin exclusions, guests not covered, successful sign-ins matching only report-only policies, and any Microsoft baseline template that is Partial, Report-only or Not configured (under **Microsoft Baseline**).
+Typical warnings: MFA coverage/registration below target, report-only policies without an enforced equivalent, policies with no assignments, stale policies, missing object references, non-break-glass admin exclusions, guests not covered, successful sign-ins matching only report-only policies, workloads not fully covered by enforced MFA (under **Workload Coverage**), and any Microsoft baseline template that is Partial, Report-only or Not configured (under **Microsoft Baseline**).
+
+### Report-only impact estimate
+
+For every report-only policy with a matching `displayName`, the tool counts successful sign-ins in the window whose `appliedConditionalAccessPolicies` included a `reportOnly*` result for it. The **Report-only Impact** tab and exported table show matched sign-ins, distinct users and apps with counts (e.g. `noah@contoso.com (1)`), and the report-only findings include the same breakdown to help prioritise enforcement.
+
+### Drift / comparison mode
+
+When an analysis runs, the tool looks in the output folder for the newest `CAGapReport_*` folder containing a `CAGapReport.json` with the same tenant ID and sample/live mode. Findings are keyed by `Section|Check` and classified as **New**, **Resolved**, **Changed** (status changed) or **Unchanged**. The **Drift** tab, HTML/Markdown exports and the dashboard Findings card show the counts; JSON includes the `Drift` object. The first run in an empty folder simply reports no previous report. Drift compares analysis runs, so export after the analysis you want to compare (each exported folder contains its JSON).
+
+### Remediation plan
+
+Every export also writes `CAGapRemediationPlan.md`: baseline template gaps grouped by status (Not configured / Partial / Report-only) with priority (P1–P3), owner and action, followed by open findings grouped by section with priority, owner, detail and remediation. It is intended for ticketing or handing work to the identity, messaging, collaboration or security operations teams.
 
 ---
 
@@ -154,7 +196,7 @@ Typical warnings: MFA coverage/registration below target, report-only policies w
 
 `Run Sample Analysis` (or `-SelfTest`) uses a built-in fictitious Contoso tenant with deliberate gaps: a report-only legacy-auth block, an MFA policy with a deleted-group exclusion, a browser-only partial policy, a stale report-only pilot, a policy with no assignments, an uncovered admin break-glass account, uncovered guests, successful legacy sign-ins, two PIM eligible-only admins (one not covered by enforced MFA) and admins without phishing-resistant methods. It also contains policies that satisfy three Microsoft baseline templates, are partial on two and leave the remaining ten report-only or not configured. No sign-in or module is needed for sample mode.
 
-Current sample expectations (also covered by Pester): **73.3%** MFA coverage (11/15), legacy status **Report-only**, **3 critical / 21 warning / 3 OK** findings (12 of the warnings are the non-enforced Microsoft baseline templates), Microsoft baseline **3 enforced / 2 partial / 4 report-only / 6 not configured** of 15, admins **3 of 4 covered** (2 PIM eligible-only), **1 of 4** admins with phishing-resistant registration, **6** uncovered accounts, **4** unregistered members, **3** successful legacy sign-ins.
+Current sample expectations (also covered by Pester): **73.3%** MFA coverage (11/15), legacy status **Report-only**, **3 critical / 22 warning / 4 OK** findings of 29 (the extra warnings include the non-enforced Microsoft baseline templates and workloads without enforced coverage), Microsoft baseline **3 enforced / 2 partial / 4 report-only / 6 not configured** of 15, admins **3 of 4 covered** (2 PIM eligible-only), **1 of 4** admins with phishing-resistant registration, **6** uncovered accounts, **4** unregistered members, **3** successful legacy sign-ins, **13** CA policies (including an Exchange Online MFA policy), **2** named locations (1 trusted), workload matrix **1 enforced / 6** (Exchange Online), and report-only impact **2 policies matched across 3 successful sign-ins** (legacy pilot: 2 sign-ins, 2 users, 2 apps; legacy block: 1 sign-in).
 
 ---
 
@@ -163,10 +205,11 @@ Current sample expectations (also covered by Pester): **73.3%** MFA coverage (11
 ```
 Reports/
 └── CAGapReport_<Tenant>_<yyyyMMdd-HHmmss>/
-    ├── CAGapReport.html     dashboard cards + Microsoft baseline + findings + privileged accounts + detail tables (self-contained, offline)
-    ├── CAGapReport.md       same content in Markdown
-    ├── CAGapFindings.csv    Status, Section, Check, Detail, Remediation
-    └── CAGapReport.json     complete report data (Meta, Summary, Findings, Baseline, Admins, Policies, user lists)
+    ├── CAGapReport.html           dashboard cards + Microsoft baseline + workload coverage + report-only impact + findings + drift + privileged accounts + named locations + detail tables (self-contained, offline)
+    ├── CAGapReport.md             same content in Markdown
+    ├── CAGapFindings.csv          Status, Section, Check, Detail, Remediation
+    ├── CAGapReport.json           complete report data (Meta, Summary, Findings, Baseline, Workloads, ReportOnlyImpact, NamedLocations, Admins, Policies, Drift, user lists)
+    └── CAGapRemediationPlan.md    grouped remediation plan by baseline template / section with owner and priority
 ```
 
 ---
@@ -184,7 +227,7 @@ pwsh -STA -File .\CAGapAnalyzer-GUI.ps1 -SelfTest
 Invoke-Pester ./Tests/CAGapAnalyzer.Tests.ps1 -Output Detailed
 ```
 
-The Pester suite loads only the function definitions from the script's AST (no window or Graph calls) and covers break-glass detection, phishing-resistant method detection, policy scope matching, user inclusion/exclusion, sample-tenant metrics and baseline/admin results, custom thresholds, PIM eligible admin coverage (including group-eligible and role-targeted policy matching), phishing-resistant registration checks, admin/legacy/block-all edge cases, Security Defaults, authentication strengths, and all four export formats.
+The Pester suite (**55 tests**) loads only the function definitions from the script's AST (no window or Graph calls) and covers break-glass detection, phishing-resistant method detection, policy scope matching, user inclusion/exclusion, sample-tenant metrics and baseline/admin results, custom thresholds, PIM eligible admin coverage (including group-eligible and role-targeted policy matching), phishing-resistant registration checks, admin/legacy/block-all edge cases, Security Defaults, authentication strengths, `ConvertTo-CANormalizedPolicy` against realistic Graph JSON, named locations and `AllTrusted` highlighting, workload coverage, report-only impact, retry/throttle helpers, drift comparison and persistence, remediation plan and all export formats, unattended parameters and the Teams webhook payload.
 
 ---
 
@@ -192,7 +235,9 @@ The Pester suite loads only the function definitions from the script's AST (no w
 
 - PIM eligible role assignments are read from `/roleManagement/directory/roleEligibilityScheduleInstances` (active eligibility windows only) and require Entra ID P2; eligible groups are expanded using the collected group membership. PIM for Groups membership (member eligibility, not role eligibility) and Azure resource roles (RBAC) are not evaluated.
 - Phishing-resistant registration relies on `methodsRegistered` in the Graph registration-details report; if that report is unavailable, admin MFA/registration checks are skipped and the Privileged Accounts table shows `Unknown`.
-- Group membership is read per group; very large tenants with thousands of groups will take longer to collect.
-- Coverage is evaluated at the account level across "All cloud apps"; per-application coverage is not calculated.
-- Sign-in collection is capped at 5,000 records in the window; the report records a warning if a section cannot be collected.
-- This tool is read-only and does not replace a full design review of Conditional Access policies (e.g. named locations, device compliance state, risk conditions).
+- Group membership is read per group with a short delay between calls; very large tenants with thousands of groups will take longer to collect. Transient Graph errors and throttling (HTTP 408/429/5xx) are retried up to 5 times using `Retry-After` or capped exponential backoff.
+- Coverage is evaluated at the account level across "All cloud apps". The workload matrix checks whether a full-scope enforced MFA policy applies to all apps or to each workload's app ID; it is a coverage indicator, not a per-request evaluation of every app in the tenant.
+- Named locations and trusted-location exclusions are surfaced for explainability; `AllTrusted` is treated as a scope limitation (partial coverage), not as protection.
+- Report-only impact is estimated from successful sign-ins in the collection window only (capped at 5,000 records) and matches policies by `displayName`; policies without a matching sign-in show zero. Drift compares against the latest exported JSON in the output folder for the same tenant/mode.
+- Unattended app-only runs require the corresponding application permissions and admin consent; `Reports.Read.All` is needed for authentication-method registration details. The Teams webhook (if supplied) is outbound only.
+- This tool is read-only and does not replace a full design review of Conditional Access policies (e.g. device compliance state, risk conditions, authentication flows).
